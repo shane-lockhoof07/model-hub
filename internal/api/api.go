@@ -144,13 +144,13 @@ type CanRerun struct {
 }
 
 type Endpoint struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Provider  string         `json:"provider"`
-	State     string         `json:"state"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Provider  string          `json:"provider"`
+	State     string          `json:"state"`
 	Loaded    *[]probe.Loaded `json:"loaded,omitempty"` // local endpoints only; [] when nothing is loaded
-	Model     string         `json:"model,omitempty"`
-	CheckedAt time.Time      `json:"checked_at"`
+	Model     string          `json:"model,omitempty"`
+	CheckedAt time.Time       `json:"checked_at"`
 }
 
 type Waiting struct {
