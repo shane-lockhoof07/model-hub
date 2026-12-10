@@ -85,7 +85,7 @@ func (d *Demo) Summary(now time.Time) Summary {
 	}
 	sum.Endpoints = []Endpoint{
 		{ID: "pc-ollama", Name: "PC GPU", Provider: "ollama", State: "up",
-			Loaded: []probe.Loaded{{Model: "qwen3.5:4b", VRAMGB: 3.9}}, CheckedAt: now},
+			Loaded: &[]probe.Loaded{{Model: "qwen3.5:4b", VRAMGB: 3.9}}, CheckedAt: now},
 		{ID: "claude", Name: "Claude", Provider: "claude", State: "ready", Model: "claude-opus-5-5", CheckedAt: now},
 	}
 	oldest := now.Add(-5 * time.Hour)

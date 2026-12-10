@@ -162,11 +162,11 @@ func clients(ctx context.Context, st *store.Store) error {
 	for _, a := range as {
 		state := "active"
 		if a.RevokedAt != nil {
-			state = "revoked " + a.RevokedAt.Format("2006-01-02")
+			state = "revoked " + a.RevokedAt.Local().Format("2006-01-02")
 		}
 		seen := "never seen"
 		if a.LastSeenAt != nil {
-			seen = "seen " + a.LastSeenAt.Format("2006-01-02 15:04")
+			seen = "seen " + a.LastSeenAt.Local().Format("2006-01-02 15:04")
 		}
 		fmt.Printf("%-20s %-7s …%s  %s, %s\n", a.Name, a.Role, a.TokenHint, state, seen)
 	}

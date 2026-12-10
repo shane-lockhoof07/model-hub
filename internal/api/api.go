@@ -148,7 +148,7 @@ type Endpoint struct {
 	Name      string         `json:"name"`
 	Provider  string         `json:"provider"`
 	State     string         `json:"state"`
-	Loaded    []probe.Loaded `json:"loaded,omitempty"`
+	Loaded    *[]probe.Loaded `json:"loaded,omitempty"` // local endpoints only; [] when nothing is loaded
 	Model     string         `json:"model,omitempty"`
 	CheckedAt time.Time      `json:"checked_at"`
 }
@@ -204,7 +204,7 @@ func (s *Server) Build(ctx context.Context) (Summary, error) {
 	if s.Ollama != nil {
 		st := s.Ollama.Last()
 		sum.Endpoints = append(sum.Endpoints, Endpoint{ID: "pc-ollama", Name: "PC GPU", Provider: "ollama",
-			State: st.State, Loaded: st.Loaded, CheckedAt: st.CheckedAt.Truncate(time.Second)})
+			State: st.State, Loaded: &st.Loaded, CheckedAt: st.CheckedAt.Truncate(time.Second)})
 	}
 	configured, model, err := s.Store.CloudStatus(ctx)
 	if err != nil {

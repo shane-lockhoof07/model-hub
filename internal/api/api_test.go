@@ -350,12 +350,17 @@ func TestEndpointFromProbe(t *testing.T) {
 	e.srv.Ollama.Check(context.Background())
 	s := e.summary(e.viewer)
 	pc := s.Endpoints[0]
-	if pc.ID != "pc-ollama" || pc.State != "up" || len(pc.Loaded) != 1 || pc.Loaded[0].VRAMGB != 3.9 {
+	if pc.ID != "pc-ollama" || pc.State != "up" || pc.Loaded == nil || len(*pc.Loaded) != 1 || (*pc.Loaded)[0].VRAMGB != 3.9 {
 		t.Fatalf("pc %+v", pc)
 	}
 	ollama.Close()
 	if st := e.srv.Ollama.Check(context.Background()); st.State != "down" {
 		t.Fatalf("closed server: %+v", st)
+	}
+	// Nothing loaded is an empty list, not a missing field.
+	_, out := e.do(e.viewer, "GET", "/api/summary", nil)
+	if l, ok := out["endpoints"].([]any)[0].(map[string]any)["loaded"].([]any); !ok || len(l) != 0 {
+		t.Fatalf("loaded when empty: %v", out["endpoints"])
 	}
 }
 
