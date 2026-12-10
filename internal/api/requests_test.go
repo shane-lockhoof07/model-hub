@@ -266,6 +266,9 @@ func TestQueueFailuresAndCancel(t *testing.T) {
 	if code, _ := e.do(e.app, "DELETE", reqPath(id), nil); code != 409 {
 		t.Fatalf("second cancel: %d", code)
 	}
+	if s := e.summary(e.viewer); s.Counts.Failed != 1 || s.Counts.Queued != 0 {
+		t.Fatalf("a cancelled request must leave the job log: %+v", s.Counts)
+	}
 	if w.Step(context.Background()) {
 		t.Fatal("a cancelled request ran")
 	}

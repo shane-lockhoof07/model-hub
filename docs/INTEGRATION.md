@@ -322,7 +322,12 @@ the call up to that many seconds (max 120) until the request finishes.
   - `expired: queued for 36 h`.
 
 `DELETE /api/requests/{id}` withdraws a queued request: 204, or 409
-`not_queued` once it has started.
+`not_queued` once it has started. Its job leaves the log, since it never ran.
+
+**Thinking models** (qwen3.5): they think before answering by default, and
+thinking counts against the token limit. For short answers turn it off:
+`"think": false` in an Ollama body, `"reasoning_effort": "none"` on the
+OpenAI endpoint. Otherwise allow enough tokens.
 
 ### How the queue decides
 

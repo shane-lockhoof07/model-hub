@@ -198,7 +198,8 @@ func (s *Store) FinishRequest(ctx context.Context, id int64, ok bool, status int
 	return tx.Commit()
 }
 
-// CancelRequest withdraws one of the app's queued requests.
+// CancelRequest withdraws one of the app's queued requests. Its job leaves
+// the log: it never ran, so it is neither done nor a failure to rerun.
 func (s *Store) CancelRequest(ctx context.Context, appID, id int64) error {
 	q, err := s.RequestByID(ctx, id)
 	if err != nil || q.AppID != appID {
@@ -215,8 +216,7 @@ func (s *Store) CancelRequest(ctx context.Context, appID, id int64) error {
 		return ErrNotQueued
 	}
 	if q.JobID != nil {
-		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state = 'failed', error = 'canceled', finished_at = now(),
-			updated_at = now() WHERE id = $1 AND state IN ('queued', 'running')`, *q.JobID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = $1 AND state = 'queued'`, *q.JobID); err != nil {
 			return err
 		}
 	}
