@@ -1,0 +1,92 @@
+# Deny everything, then allow exactly what the service needs:
+#
+#   apps (namespaces labelled model-hub.client=true) ┐
+#   the node (screens running on the host)          ┴> api:8080 -> postgres:5432
+#   db-backup job -> postgres:5432
+#
+# An app's namespace opts in with the label; nothing else can reach the API.
+# The local model server (Ollama) is outside the cluster: an overlay adds an
+# egress ipBlock for its address and port.
+#
+# Traffic from the node arrives from its address on the pod network;
+# 10.42.0.1 is the k3s default for the first node. Change it in an overlay if
+# yours differs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: model-hub
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: model-hub
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-hub
+  namespace: model-hub
+spec:
+  podSelector:
+    matchLabels: { app: model-hub }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { model-hub.client: "true" }
+        - ipBlock: { cidr: 10.42.0.1/32 }
+      ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    - to:
+        - podSelector: { matchLabels: { app: postgres } }
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres
+  namespace: model-hub
+spec:
+  podSelector:
+    matchLabels: { app: postgres }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: model-hub } }
+        - podSelector: { matchLabels: { app: db-backup } }
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-backup
+  namespace: model-hub
+spec:
+  podSelector:
+    matchLabels: { app: db-backup }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector: { matchLabels: { app: postgres } }
+      ports:
+        - { protocol: TCP, port: 5432 }

@@ -1,0 +1,179 @@
+// model-hub: one place that knows what the home's AI models are doing.
+//
+// Apps report their AI jobs here; screens read a summary (ran, failed,
+// what's loaded on the GPU) and ask for failed jobs to be rerun, locally or
+// in the cloud. It grows into the queue that hands out the GPU.
+//
+// Settings (environment):
+//
+//	MODELHUB_DATABASE_URL  postgres://user:pass@host:5432/db?sslmode=disable   (required)
+//	MODELHUB_ADDR          listen address (default :8080). Cluster-internal: never publish it.
+//	MODELHUB_OLLAMA_URL    the local model server to watch, e.g. http://192.168.1.20:11434 (optional)
+//	TZ                     time zone for timestamps (default: the system's)
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"model-hub/internal/api"
+	"model-hub/internal/probe"
+	"model-hub/internal/store"
+)
+
+const usage = `model-hub: the home's AI job log
+
+  model-hub serve                                   run the service
+  model-hub migrate                                 apply database migrations and exit
+  model-hub client-add <name> --role app|viewer|demo
+                                                    make a client token (shown once)
+        app     an app that runs AI jobs: reports them, picks up reruns
+        viewer  a screen: reads the summary, asks for reruns and "run now"
+        demo    a viewer that gets synthetic data (for building screens)
+  model-hub clients                                 list clients
+  model-hub client-revoke <name>
+`
+
+func main() {
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cmd, args := os.Args[1], os.Args[2:]
+	if cmd == "help" || cmd == "-h" || cmd == "--help" {
+		fmt.Print(usage)
+		return
+	}
+	url := os.Getenv("MODELHUB_DATABASE_URL")
+	if url == "" {
+		fail(errors.New("MODELHUB_DATABASE_URL is not set"))
+	}
+	st, err := store.Open(ctx, url)
+	if err != nil {
+		fail(err)
+	}
+	defer st.Close()
+
+	switch cmd {
+	case "migrate":
+		fmt.Println("schema up to date")
+	case "serve":
+		err = serve(ctx, log, st)
+	case "client-add":
+		err = clientAdd(ctx, st, args)
+	case "clients":
+		err = clients(ctx, st)
+	case "client-revoke":
+		if len(args) != 1 {
+			err = errors.New("usage: model-hub client-revoke <name>")
+		} else if err = st.RevokeApp(ctx, args[0]); err == nil {
+			fmt.Println("revoked", args[0])
+		}
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fail(err)
+	}
+}
+
+func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
+	srv := &api.Server{Store: st, Demo: api.NewDemo(), Log: log}
+	if u := os.Getenv("MODELHUB_OLLAMA_URL"); u != "" {
+		srv.Ollama = probe.NewOllama(u)
+		go srv.Ollama.Run(ctx, 30*time.Second)
+	}
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			if err := st.Prune(ctx); err != nil && ctx.Err() == nil {
+				log.Error("prune", "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+
+	addr := os.Getenv("MODELHUB_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	hs := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	errc := make(chan error, 1)
+	go func() {
+		log.Info("listening", "addr", addr)
+		errc <- hs.ListenAndServe()
+	}()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return hs.Shutdown(sctx)
+}
+
+func clientAdd(ctx context.Context, st *store.Store, args []string) error {
+	if len(args) != 3 || args[1] != "--role" {
+		return errors.New("usage: model-hub client-add <name> --role app|viewer|demo")
+	}
+	name, role := args[0], args[2]
+	if role != "app" && role != "viewer" && role != "demo" {
+		return errors.New("role must be app, viewer or demo")
+	}
+	tok, hash, hint := api.NewToken()
+	if _, err := st.CreateApp(ctx, name, role, hash, hint); err != nil {
+		return fmt.Errorf("adding %q (names are lowercase letters, digits and dashes): %w", name, err)
+	}
+	fmt.Fprintf(os.Stderr, "Client %q (%s) added. Its token, shown only this once:\n", name, role)
+	fmt.Println(tok)
+	return nil
+}
+
+func clients(ctx context.Context, st *store.Store) error {
+	as, err := st.Apps(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range as {
+		state := "active"
+		if a.RevokedAt != nil {
+			state = "revoked " + a.RevokedAt.Format("2006-01-02")
+		}
+		seen := "never seen"
+		if a.LastSeenAt != nil {
+			seen = "seen " + a.LastSeenAt.Format("2006-01-02 15:04")
+		}
+		fmt.Printf("%-20s %-7s …%s  %s, %s\n", a.Name, a.Role, a.TokenHint, state, seen)
+	}
+	return nil
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "model-hub:", err)
+	os.Exit(1)
+}

@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: model-hub
+  labels:
+    kubernetes.io/metadata.name: model-hub
+    # Pod Security "restricted": no root, no privilege escalation, no extra
+    # capabilities, no host access. Every pod here meets it.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

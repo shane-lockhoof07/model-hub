@@ -1,0 +1,6 @@
+/capture
+/capture.exe
+*.test
+*.out
+.env
+secrets.yaml

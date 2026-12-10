@@ -1,0 +1,19 @@
+# The deployable service with placeholder settings. Point an overlay at this
+# directory to set your own address, model server and storage:
+#   kubectl kustomize deploy/k8s/base
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - storage.yaml
+  - network-policies.yaml
+  - postgres.yaml
+  - backup.yaml
+  - model-hub.yaml
+configMapGenerator:
+  - name: postgres-init
+    namespace: model-hub
+    files:
+      - 10-app-role.sh
+generatorOptions:
+  disableNameSuffixHash: true

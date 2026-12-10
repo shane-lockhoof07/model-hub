@@ -1,0 +1,13 @@
+# Nightly database dumps (backup.yaml). Small, but worth putting on mirrored
+# disks: an overlay usually binds this to a fixed path. The database itself
+# is the postgres StatefulSet's volume.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-hub-backups
+  namespace: model-hub
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

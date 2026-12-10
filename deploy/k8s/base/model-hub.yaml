@@ -1,0 +1,76 @@
+# The service: one listener, cluster-internal. Apps report jobs to it and
+# screens read its summary; nothing here is meant for the internet.
+# An overlay usually pins the Service's address (so a process on the node can
+# reach it without DNS) and sets MODELHUB_OLLAMA_URL.
+#
+# Secret model-hub-app (deploy/k8s/secrets.example.yaml): MODELHUB_DATABASE_URL
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: model-hub
+spec:
+  type: ClusterIP
+  selector: { app: model-hub }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-hub
+  namespace: model-hub
+spec:
+  replicas: 1 # the endpoint checks and demo state are in memory
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: model-hub }
+  template:
+    metadata:
+      labels: { app: model-hub }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: migrate
+          image: localhost:32000/model-hub:latest
+          args: ["migrate"]
+          envFrom:
+            - secretRef: { name: model-hub-app }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { memory: 16Mi, cpu: 10m }
+            limits: { memory: 128Mi, cpu: 500m }
+      containers:
+        - name: model-hub
+          image: localhost:32000/model-hub:latest
+          imagePullPolicy: Always
+          args: ["serve"]
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - secretRef: { name: model-hub-app }
+          env:
+            - { name: TZ, value: America/Denver }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            requests: { memory: 24Mi, cpu: 10m }
+            limits: { memory: 256Mi, cpu: "1" }

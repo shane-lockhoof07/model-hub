@@ -1,0 +1,62 @@
+# Nightly dump to the model-hub-backups volume. Keeps the newest 14.
+# Custom format; restore into an empty database with
+#   pg_restore --no-owner --no-privileges -U modelhub -d modelhub <file>
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: db-backup
+  namespace: model-hub
+spec:
+  schedule: "55 3 * * *"
+  timeZone: America/Denver
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels: { app: db-backup }
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: dump
+              image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              command:
+                - /bin/sh
+                - -euc
+                - |
+                  out="/backup/model-hub-$(date +%Y-%m-%d).dump"
+                  # Write beside, then rename: a failed run never leaves a
+                  # truncated file that looks like a good backup.
+                  pg_dump -h postgres -U modelhub -d modelhub -Fc -f "$out.tmp"
+                  pg_restore --list "$out.tmp" >/dev/null
+                  mv "$out.tmp" "$out"
+                  ls -1t /backup/model-hub-*.dump | tail -n +15 | xargs -r rm -f
+                  ls -l /backup
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: model-hub-db, key: app-password }
+              volumeMounts:
+                - { name: backup, mountPath: /backup }
+              resources:
+                requests: { memory: 32Mi, cpu: 10m }
+                limits: { memory: 256Mi, cpu: 500m }
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: model-hub-backups
