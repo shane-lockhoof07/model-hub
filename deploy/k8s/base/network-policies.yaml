@@ -5,8 +5,8 @@
 #   db-backup job -> postgres:5432
 #
 # An app's namespace opts in with the label; nothing else can reach the API.
-# The local model server (Ollama) is outside the cluster: an overlay adds an
-# egress ipBlock for its address and port.
+# The local model server (Ollama) is outside the cluster, and the wake helper
+# (host/) is on the node: an overlay adds egress ipBlocks for both.
 #
 # Traffic from the node arrives from its address on the pod network;
 # 10.42.0.1 is the k3s default for the first node. Change it in an overlay if

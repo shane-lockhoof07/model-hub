@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -361,6 +362,52 @@ func TestEndpointFromProbe(t *testing.T) {
 	_, out := e.do(e.viewer, "GET", "/api/summary", nil)
 	if l, ok := out["endpoints"].([]any)[0].(map[string]any)["loaded"].([]any); !ok || len(l) != 0 {
 		t.Fatalf("loaded when empty: %v", out["endpoints"])
+	}
+}
+
+func TestWake(t *testing.T) {
+	e := setup(t)
+	if code, out := e.do(e.viewer, "POST", "/api/wake", nil); code != 503 || out["error"] != "wake_not_configured" {
+		t.Fatalf("no waker: %d %v", code, out)
+	}
+	var up atomic.Bool
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			// Asleep: no answer before the probe gives up.
+			time.Sleep(300 * time.Millisecond)
+		}
+		io.WriteString(w, `{"models":[]}`)
+	}))
+	defer ollama.Close()
+	var sent atomic.Int32
+	helper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-token" || r.URL.Path != "/wake" {
+			w.WriteHeader(401)
+			return
+		}
+		sent.Add(1)
+		w.WriteHeader(202)
+	}))
+	defer helper.Close()
+	o := probe.NewOllama(ollama.URL)
+	o.Timeout = 100 * time.Millisecond
+	e.srv.Ollama = o
+	e.srv.Waker = probe.NewWaker(helper.URL+"/wake", "secret-token", o)
+
+	code, out := e.do(e.viewer, "POST", "/api/wake", nil)
+	if code != 202 || out["state"] != "waking" || sent.Load() != 1 {
+		t.Fatalf("asleep: %d %v, %d packets", code, out, sent.Load())
+	}
+	if st := e.summary(e.viewer).Endpoints[0].State; st != "waking" {
+		t.Fatalf("summary while waking: %s", st)
+	}
+	// A second request within the minute sends nothing new.
+	if code, _ := e.do(e.app, "POST", "/api/wake", nil); code != 202 || sent.Load() != 1 {
+		t.Fatalf("second wake: %d, %d packets", code, sent.Load())
+	}
+	up.Store(true)
+	if code, out := e.do(e.viewer, "POST", "/api/wake", nil); code != 200 || out["state"] != "up" {
+		t.Fatalf("awake: %d %v", code, out)
 	}
 }
 

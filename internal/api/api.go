@@ -32,6 +32,7 @@ const (
 type Server struct {
 	Store  *store.Store
 	Ollama *probe.Ollama // nil: no local model server is watched
+	Waker  *probe.Waker  // nil: no Wake-on-LAN
 	Demo   *Demo
 	Log    *slog.Logger
 }
@@ -42,6 +43,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/summary", s.auth(s.summary, "app", "viewer", "demo"))
 	m.HandleFunc("POST /api/jobs/{id}/rerun", s.auth(s.rerun, "viewer", "demo"))
 	m.HandleFunc("POST /api/run-now", s.auth(s.runNow, "viewer", "demo"))
+	m.HandleFunc("POST /api/wake", s.auth(s.wake, "app", "viewer", "demo"))
 	m.HandleFunc("POST /api/jobs", s.auth(s.createJob, "app"))
 	m.HandleFunc("PATCH /api/jobs/{id}", s.auth(s.updateJob, "app"))
 	m.HandleFunc("PUT /api/heartbeat", s.auth(s.heartbeat, "app"))
@@ -203,6 +205,9 @@ func (s *Server) Build(ctx context.Context) (Summary, error) {
 	}
 	if s.Ollama != nil {
 		st := s.Ollama.Last()
+		if st.State != "up" && s.Waker.Waking(now) {
+			st.State = "waking"
+		}
 		sum.Endpoints = append(sum.Endpoints, Endpoint{ID: "pc-ollama", Name: "PC GPU", Provider: "ollama",
 			State: st.State, Loaded: &st.Loaded, CheckedAt: st.CheckedAt.Truncate(time.Second)})
 	}
@@ -256,6 +261,9 @@ func (s *Server) rerun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Log.Info("rerun requested", "job", id, "where", in.Where, "by", client(r).Name)
+	if in.Where == "local" {
+		s.wakeInBackground("local rerun")
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"rerun": store.RerunState{
 		State: "queued", Where: a.Target, RequestedAt: a.RequestedAt}})
 }
@@ -295,8 +303,56 @@ func (s *Server) runNow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable")
 	default:
 		s.Log.Info("run now requested", "by", client(r).Name)
+		if client(r).Role != "demo" {
+			s.wakeInBackground("run now")
+		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"started": true})
 	}
+}
+
+// wake: make sure the GPU machine is on. 200 {"state":"up"} if its model
+// server answers, 202 {"state":"waking"} if a wake packet went out (or one
+// did less than a minute ago); poll the summary until pc-ollama is "up".
+func (s *Server) wake(w http.ResponseWriter, r *http.Request) {
+	if client(r).Role == "demo" {
+		writeJSON(w, http.StatusOK, map[string]string{"state": "up"})
+		return
+	}
+	if s.Waker == nil {
+		writeErr(w, http.StatusServiceUnavailable, "wake_not_configured")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	st, err := s.Waker.Wake(ctx)
+	if err != nil {
+		s.Log.Error("wake", "err", err, "by", client(r).Name)
+		writeErr(w, http.StatusServiceUnavailable, "wake_failed")
+		return
+	}
+	if st == "waking" {
+		s.Log.Info("waking the GPU machine", "by", client(r).Name)
+		writeJSON(w, http.StatusAccepted, map[string]string{"state": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"state": st})
+}
+
+// wakeInBackground wakes the machine for work that will need it soon (a
+// local rerun, the backlog), without holding up the request.
+func (s *Server) wakeInBackground(why string) {
+	if s.Waker == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if st, err := s.Waker.Wake(ctx); err != nil {
+			s.Log.Error("wake", "for", why, "err", err)
+		} else if st == "waking" {
+			s.Log.Info("waking the GPU machine", "for", why)
+		}
+	}()
 }
 
 // ---- app endpoints

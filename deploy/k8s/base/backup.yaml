@@ -8,7 +8,7 @@ metadata:
   namespace: model-hub
 spec:
   schedule: "55 3 * * *"
-  timeZone: America/Denver
+  timeZone: UTC
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
   successfulJobsHistoryLimit: 3

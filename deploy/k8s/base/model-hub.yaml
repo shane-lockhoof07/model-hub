@@ -4,6 +4,7 @@
 # reach it without DNS) and sets MODELHUB_OLLAMA_URL.
 #
 # Secret model-hub-app (deploy/k8s/secrets.example.yaml): MODELHUB_DATABASE_URL
+# Secret model-hub-wake (optional, host/install-wake-helper.sh): MODELHUB_WAKE_TOKEN
 apiVersion: v1
 kind: Service
 metadata:
@@ -57,8 +58,10 @@ spec:
             - { name: http, containerPort: 8080 }
           envFrom:
             - secretRef: { name: model-hub-app }
+            # Made by host/install-wake-helper.sh, if you use Wake-on-LAN.
+            - secretRef: { name: model-hub-wake, optional: true }
           env:
-            - { name: TZ, value: America/Denver }
+            - { name: TZ, value: UTC }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

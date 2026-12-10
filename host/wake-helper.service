@@ -1,0 +1,27 @@
+[Unit]
+Description=model-hub wake helper (Wake-on-LAN for the GPU machine)
+After=network-online.target k3s.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/model-hub/wake-helper.env
+LoadCredential=token:/etc/model-hub/wake.token
+ExecStart=/usr/bin/python3 /usr/local/lib/model-hub/wake-helper.py
+DynamicUser=yes
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

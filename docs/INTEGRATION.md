@@ -150,11 +150,34 @@ How a failed rerun shows: when your rerun job finishes, the original job
 leaves the failed list. If the rerun failed, it takes the original's place,
 with its own buttons. There is one line per piece of work, never two.
 
+### Wake the GPU machine
+
+`POST /api/wake` (no body) makes sure the machine with the local models is
+on before you use it:
+
+- **200** `{"state": "up"}`: its model server answers. Go ahead.
+- **202** `{"state": "waking"}`: a Wake-on-LAN packet went out, or one did
+  less than a minute ago.
+  - Poll `GET /api/summary` every 5–10 s until `pc-ollama.state` is `up`.
+    It shows `waking` meanwhile.
+  - It is usually under a minute; give up after 3 minutes and fail the job
+    with `PC asleep`.
+- **503** `{"error": "wake_not_configured" | "wake_failed"}`: no wake is
+  possible. Fail the job with `PC asleep`.
+
+model-hub already wakes the machine itself when a **local** rerun or
+**run now** is requested. Your app still has to wait for `up` before calling
+the model.
+
+The machine holds itself awake while a model is loaded. Once nothing is
+loaded it goes back to sleep on its own, so set `keep_alive` sensibly (0
+after a batch).
+
 ### Read the summary (optional for apps)
 
 `GET /api/summary` is the same as screens see. It's useful before heavy work:
-`endpoints[]` has `pc-ollama` with `state` `up` | `asleep` | `down` and the
-models in memory.
+`endpoints[]` has `pc-ollama` with `state` `up` | `waking` | `asleep` |
+`down` and the models in memory (`loaded`, `[]` when none).
 
 ## A minimal client (Go)
 

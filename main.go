@@ -9,6 +9,8 @@
 //	MODELHUB_DATABASE_URL  postgres://user:pass@host:5432/db?sslmode=disable   (required)
 //	MODELHUB_ADDR          listen address (default :8080). Cluster-internal: never publish it.
 //	MODELHUB_OLLAMA_URL    the local model server to watch, e.g. http://192.168.1.20:11434 (optional)
+//	MODELHUB_WAKE_URL      the node's wake helper, e.g. http://10.42.0.1:9099/wake (optional; host/)
+//	MODELHUB_WAKE_TOKEN    its token (set by host/install-wake-helper.sh)
 //	TZ                     time zone for timestamps (default: the system's)
 package main
 
@@ -94,6 +96,10 @@ func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
 	if u := os.Getenv("MODELHUB_OLLAMA_URL"); u != "" {
 		srv.Ollama = probe.NewOllama(u)
 		go srv.Ollama.Run(ctx, 30*time.Second)
+		if wu, wt := os.Getenv("MODELHUB_WAKE_URL"), os.Getenv("MODELHUB_WAKE_TOKEN"); wu != "" && wt != "" {
+			srv.Waker = probe.NewWaker(wu, wt, srv.Ollama)
+			log.Info("wake-on-LAN enabled", "helper", wu)
+		}
 	}
 	go func() {
 		t := time.NewTicker(time.Hour)
