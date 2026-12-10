@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"model-hub/internal/probe"
+	"model-hub/internal/queue"
 	"model-hub/internal/store"
 )
 
@@ -33,6 +34,7 @@ type Server struct {
 	Store  *store.Store
 	Ollama *probe.Ollama // nil: no local model server is watched
 	Waker  *probe.Waker  // nil: no Wake-on-LAN
+	Queue  *queue.Worker // nil: no GPU queue
 	Demo   *Demo
 	Log    *slog.Logger
 }
@@ -44,6 +46,11 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/jobs/{id}/rerun", s.auth(s.rerun, "viewer", "demo"))
 	m.HandleFunc("POST /api/run-now", s.auth(s.runNow, "viewer", "demo"))
 	m.HandleFunc("POST /api/wake", s.auth(s.wake, "app", "viewer", "demo"))
+	m.HandleFunc("POST /api/requests", s.authLimit(MaxRequestBody, s.createRequest, "app"))
+	m.HandleFunc("GET /api/requests/{id}", s.auth(s.getRequest, "app"))
+	m.HandleFunc("DELETE /api/requests/{id}", s.auth(s.cancelRequest, "app"))
+	m.HandleFunc("POST /v1/chat/completions", s.authLimit(MaxRequestBody, s.openAIChat, "app"))
+	m.HandleFunc("GET /v1/models", s.auth(s.openAIModels, "app"))
 	m.HandleFunc("POST /api/jobs", s.auth(s.createJob, "app"))
 	m.HandleFunc("PATCH /api/jobs/{id}", s.auth(s.updateJob, "app"))
 	m.HandleFunc("PUT /api/heartbeat", s.auth(s.heartbeat, "app"))
@@ -67,6 +74,10 @@ type ctxKey struct{}
 func client(r *http.Request) store.App { return r.Context().Value(ctxKey{}).(store.App) }
 
 func (s *Server) auth(next http.HandlerFunc, roles ...string) http.HandlerFunc {
+	return s.authLimit(MaxBody, next, roles...)
+}
+
+func (s *Server) authLimit(limit int64, next http.HandlerFunc, roles ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -96,7 +107,10 @@ func (s *Server) auth(next http.HandlerFunc, roles ...string) http.HandlerFunc {
 		if err := s.Store.Touch(r.Context(), app.ID); err != nil {
 			s.Log.Warn("touch", "client", app.Name, "err", err)
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
+		if limit > MaxBody {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(60 * time.Second))
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		next(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, app)))
 	}
 }
@@ -113,6 +127,8 @@ type Summary struct {
 	FailedMore  int              `json:"failed_more"`
 	Endpoints   []Endpoint       `json:"endpoints"`
 	Waiting     Waiting          `json:"waiting"`
+	// The GPU queue; absent when the queue is off.
+	Queue *QueueSummary `json:"queue,omitempty"`
 }
 
 type RunningJob struct {
@@ -224,6 +240,9 @@ func (s *Server) Build(ctx context.Context) (Summary, error) {
 		return sum, err
 	}
 	if sum.Waiting.RunRequestedAt, err = s.Store.RunRequestedAt(ctx); err != nil {
+		return sum, err
+	}
+	if sum.Queue, err = s.queueSummary(ctx, now); err != nil {
 		return sum, err
 	}
 	return sum, nil

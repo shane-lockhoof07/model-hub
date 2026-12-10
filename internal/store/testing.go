@@ -27,3 +27,8 @@ func (s *Store) ExecForTests(ctx context.Context, q string, args ...any) error {
 	_, err := s.db.ExecContext(ctx, q, args...)
 	return err
 }
+
+// QueryRowForTests reads one row, for tests that check what is stored.
+func (s *Store) QueryRowForTests(ctx context.Context, q string, args []any, dest ...any) error {
+	return s.db.QueryRowContext(ctx, q, args...).Scan(dest...)
+}

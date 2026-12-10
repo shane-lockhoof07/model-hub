@@ -11,6 +11,11 @@
 //	MODELHUB_OLLAMA_URL    the local model server to watch, e.g. http://192.168.1.20:11434 (optional)
 //	MODELHUB_WAKE_URL      the node's wake helper, e.g. http://10.42.0.1:9099/wake (optional; host/)
 //	MODELHUB_WAKE_TOKEN    its token (set by host/install-wake-helper.sh)
+//	MODELHUB_BODY_KEYS     "1:<base64 32 bytes>": seals queued requests; with
+//	                       MODELHUB_OLLAMA_URL, turns the GPU queue on
+//	MODELHUB_FAST_MODELS   models the queue serves at any time, e.g. qwen3.5:4b,qwen3.5:9b
+//	MODELHUB_BIG_MODELS    models it serves only in the big-model window
+//	MODELHUB_BIG_WINDOW    that window, local time (default 23:00-06:00)
 //	TZ                     time zone for timestamps (default: the system's)
 package main
 
@@ -26,7 +31,9 @@ import (
 	"time"
 
 	"model-hub/internal/api"
+	"model-hub/internal/crypto"
 	"model-hub/internal/probe"
+	"model-hub/internal/queue"
 	"model-hub/internal/store"
 )
 
@@ -100,6 +107,14 @@ func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
 			srv.Waker = probe.NewWaker(wu, wt, srv.Ollama)
 			log.Info("wake-on-LAN enabled", "helper", wu)
 		}
+		w, err := newQueue(st, srv, u, log)
+		if err != nil {
+			return err
+		}
+		if w != nil {
+			srv.Queue = w
+			go w.Run(ctx)
+		}
 	}
 	go func() {
 		t := time.NewTicker(time.Hour)
@@ -107,6 +122,9 @@ func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
 		for {
 			if err := st.Prune(ctx); err != nil && ctx.Err() == nil {
 				log.Error("prune", "err", err)
+			}
+			if err := st.PruneRequests(ctx); err != nil && ctx.Err() == nil {
+				log.Error("prune requests", "err", err)
 			}
 			select {
 			case <-ctx.Done():
@@ -141,6 +159,34 @@ func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
 	sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return hs.Shutdown(sctx)
+}
+
+// newQueue builds the GPU queue from the environment; nil when it is off.
+func newQueue(st *store.Store, srv *api.Server, ollamaURL string, log *slog.Logger) (*queue.Worker, error) {
+	spec := os.Getenv("MODELHUB_BODY_KEYS")
+	if spec == "" {
+		log.Info("GPU queue off: MODELHUB_BODY_KEYS is not set")
+		return nil, nil
+	}
+	keys, err := crypto.Parse(spec)
+	if err != nil {
+		return nil, fmt.Errorf("MODELHUB_BODY_KEYS: %w", err)
+	}
+	fast, big := queue.ParseModels(os.Getenv("MODELHUB_FAST_MODELS"), os.Getenv("MODELHUB_BIG_MODELS"))
+	if len(fast)+len(big) == 0 {
+		return nil, errors.New("the GPU queue needs MODELHUB_FAST_MODELS and/or MODELHUB_BIG_MODELS")
+	}
+	win := os.Getenv("MODELHUB_BIG_WINDOW")
+	if win == "" {
+		win = "23:00-06:00"
+	}
+	w, err := queue.ParseWindow(win)
+	if err != nil {
+		return nil, fmt.Errorf("MODELHUB_BIG_WINDOW: %w", err)
+	}
+	m := queue.Models{Fast: fast, Big: big, Window: w, Loc: time.Local}
+	log.Info("GPU queue on", "fast", len(fast), "big", len(big), "big_window", w.String())
+	return queue.NewWorker(st, keys, m, ollamaURL, srv.Ollama, srv.Waker, log), nil
 }
 
 func clientAdd(ctx context.Context, st *store.Store, args []string) error {

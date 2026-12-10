@@ -652,7 +652,8 @@ func (s *Store) jobs(ctx context.Context, where string, args ...any) ([]Job, err
 func (s *Store) Prune(ctx context.Context) error {
 	for _, q := range []string{
 		`UPDATE jobs SET state = 'failed', error = 'abandoned: no update for a day', finished_at = now(), updated_at = now()
-			WHERE state IN ('queued', 'running') AND updated_at < now() - interval '1 day'`,
+			WHERE state IN ('queued', 'running') AND updated_at < now() - interval '1 day'
+			AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.job_id = jobs.id AND r.state IN ('queued', 'running'))`,
 		`DELETE FROM actions WHERE state IN ('done', 'failed') AND finished_at < now() - interval '30 days'`,
 		`UPDATE actions SET state = 'failed', error = 'never picked up', finished_at = now()
 			WHERE state = 'pending' AND requested_at < now() - interval '1 day'`,

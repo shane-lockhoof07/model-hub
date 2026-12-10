@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"model-hub/internal/probe"
+	"model-hub/internal/queue"
 	"model-hub/internal/store"
 )
 
@@ -97,6 +98,18 @@ func (d *Demo) Summary(now time.Time) Summary {
 			at := d.runNow.Truncate(time.Second)
 			sum.Waiting.RunRequestedAt = &at
 		}
+	}
+	// The GPU queue: the fast model working through a run, two big-model
+	// requests held for the night.
+	q1, q2 := now.Add(-40*time.Second), now.Add(-3*time.Hour)
+	sum.Queue = &QueueSummary{Waiting: 4,
+		Models: []QueueModel{
+			{Model: "qwen3.5:4b", Size: "fast", Waiting: 2, OldestAt: &q1},
+			{Model: "qwen3.5:35b", Size: "big", Waiting: 2, OldestAt: &q2, Held: "big_model_window"},
+		},
+		Current:   &queue.Current{ID: 9001, App: "capture", Model: "qwen3.5:4b", Started: now.Add(-4 * time.Second)},
+		Run:       &QueueRun{Model: "qwen3.5:4b", Since: now.Add(-3 * time.Minute), Count: 5},
+		BigWindow: QueueBigWindow{From: "23:00", To: "06:00", Open: false},
 	}
 	return sum
 }

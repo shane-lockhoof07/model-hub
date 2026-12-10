@@ -14,6 +14,10 @@ changed in this document first.
 
 ## What an app does
 
+0. **Sends its local model calls through the GPU queue** (`POST /api/requests`,
+   below) instead of calling Ollama directly. Each queued request is reported
+   as a job automatically, so step 1 is only for work that doesn't go through
+   the queue (cloud calls, a chain of steps you want logged as one job).
 1. **Reports each AI job.** Create it when you start (`POST /api/jobs`) and
    finish it (`PATCH /api/jobs/{id}`).
 2. **Sends a heartbeat** every minute or so (`PUT /api/heartbeat`). It covers:
@@ -235,13 +239,150 @@ func (h *Hub) Track(ctx context.Context, ref, kind, provider, model string, reru
 The same in Python is a dozen lines with `httpx` and a 3 s timeout. Keep
 the "log and carry on" shape.
 
-## Roadmap
+## The GPU queue
 
-Today model-hub watches and records. Next it **hands out the GPU**:
-- apps will ask model-hub for a turn on the local model instead of calling it
-  directly;
-- model-hub will load models in a sensible order and keep big overnight jobs
-  from colliding with quick daytime ones.
+Apps hand their local model calls to model-hub, which runs them on the GPU
+machine **one at a time**. It keeps requests for the same model together, so
+the machine swaps models as rarely as it can, and it controls loading,
+`keep_alive` and waking the machine. An app never calls Ollama directly.
 
-The job record stays the same. An app that reports jobs today only swaps
-"call Ollama" for "ask model-hub, then call".
+### Queue a request
+
+`POST /api/requests` (app token, body up to 4 MiB):
+
+```json
+{
+  "model": "qwen3.5:9b",
+  "endpoint": "chat",
+  "priority": "interactive",
+  "kind": "sort",
+  "ref": "capture-1234",
+  "not_before": null,
+  "deadline": null,
+  "body": { "messages": [{"role": "user", "content": "…"}], "format": {…}, "options": {"temperature": 0} }
+}
+```
+
+- **`model`**: one the queue serves (`GET /v1/models`). `nomic-embed-text`
+  means `nomic-embed-text:latest`. Unknown models get 400 `unknown_model`.
+- **`endpoint`**: `chat` | `generate` | `embed` (Ollama's `/api/…`) or
+  `openai_chat` (Ollama's `/v1/chat/completions`).
+- **`body`**: the request exactly as Ollama takes it. model-hub overrides
+  three fields:
+  - `model` is set to the request's model (a different `body.model` is a 400);
+  - `stream` is always `false`;
+  - `keep_alive` is model-hub's: 30 min for fast models, and big models are
+    unloaded when their run ends.
+- **`priority`**:
+  - `interactive`: a person is waiting, e.g. capture's first pass or a
+    desk rerun;
+  - `deadline`: must be done by `deadline`, e.g. the newspaper by 06:00;
+  - `bulk` (the default): whenever, e.g. overnight reruns, repairs, evals.
+- **`kind`** and **`ref`**: for the job log, as in "Report a job" (`kind`
+  defaults to the endpoint name).
+- **`not_before`**: don't run before this time.
+- **`deadline`**: required for `deadline`. A request still queued at its
+  deadline fails with `missed its deadline`.
+
+Reply: **202** with the request (below), `state: "queued"`.
+
+### Get the result
+
+`GET /api/requests/{id}` (your own requests only), optionally `?wait=60`: hold
+the call up to that many seconds (max 120) until the request finishes.
+
+```json
+{
+  "id": 41, "job_id": 977, "state": "done",
+  "model": "qwen3.5:9b", "endpoint": "chat", "priority": "interactive",
+  "created_at": "…", "started_at": "…", "finished_at": "…",
+  "position": 3,
+  "held": "big_model_window",
+  "error": "404: model \"x\" not found",
+  "status_code": 200,
+  "result": { …Ollama's reply… },
+  "result_gone": false
+}
+```
+
+- **`state`**: `queued` | `running` | `done` | `failed` | `canceled`.
+- **`position`** (queued only): how many requests arrived before it. This is
+  only a guide, since the queue groups by model.
+- **`held`** (queued only): why it can't run yet, `big_model_window` or
+  `not_before`.
+- **`result`**: the model server's reply.
+  - It is returned when `done`, and when `failed` with a reply from the model
+    server.
+  - It is deleted 5 minutes after the first fetch, and 24 h after finishing
+    in any case. After that you get `result_gone: true`, so fetch it promptly.
+- **`error`**: a short reason when `failed`, for example:
+  - `404: model "x" not found`;
+  - `timed out after 10m0s`;
+  - `model server unreachable` (after 3 tries);
+  - `expired: queued for 36 h`.
+
+`DELETE /api/requests/{id}` withdraws a queued request: 204, or 409
+`not_queued` once it has started.
+
+### How the queue decides
+
+- **Grouping:** it takes the most urgent request, then runs every queued request
+  for the same model, new arrivals included, before it switches. A run ends
+  after 40 requests or 30 minutes.
+- **Priority:**
+  - Only an `interactive` request that has waited 2 minutes interrupts a run
+    for another model. So does a `deadline` request within 30 minutes of its
+    deadline.
+  - `bulk` never interrupts.
+- **Big models** (gemma4:26b, qwen3.5:35b on the home setup) run only in the
+  big-model window, 23:00–06:00. Outside it their requests wait, with `held`
+  set. Each is unloaded as soon as its run ends.
+- **Asleep:** if the GPU machine is asleep, the queue wakes it and waits.
+  - A request in flight when the machine disappears is tried again, up to 3
+    times.
+  - A model-hub restart picks the queue up where it left off.
+- **Privacy:**
+  - Queued bodies and results are encrypted in the database with a key that
+    lives only in the cluster.
+  - Bodies are deleted when the request runs; results are deleted as
+    described above.
+  - Only the metadata (model, times, short error) stays, for a week.
+- **Timeouts:** 10 minutes per call for fast models, 45 for big ones,
+  including the cold load.
+
+### For tools that speak the OpenAI API (aider and the like)
+
+`POST /v1/chat/completions` with `Authorization: Bearer <app token>`. It
+queues the call and **answers when it has run**, holding the connection up to
+60 minutes. If the client gives up, a request that hasn't started is
+withdrawn.
+
+- Priority: header `X-Model-Hub-Priority` (`interactive` or `bulk`, the
+  default).
+- Job kind: header `X-Model-Hub-Kind` (default `chat`).
+- `stream: true` works, but the whole reply arrives as one chunk.
+- Set the client's timeout to at least the wait you'll accept. A bulk call at
+  night may queue behind a big-model run.
+- `GET /v1/models` lists the models.
+
+For example, aider: `OPENAI_API_BASE=http://<model-hub>:8080/v1`,
+`OPENAI_API_KEY=<app token>`, `--model openai/qwen3.5:9b --timeout 3600`.
+
+### In the summary
+
+`GET /api/summary` gains a `queue` object; it is absent when the queue is off.
+
+```json
+"queue": {
+  "waiting": 4,
+  "models": [
+    {"model": "qwen3.5:4b", "size": "fast", "waiting": 2, "oldest_at": "…"},
+    {"model": "qwen3.5:35b", "size": "big", "waiting": 2, "oldest_at": "…", "held": "big_model_window"}
+  ],
+  "current": {"id": 9001, "app": "capture", "model": "qwen3.5:4b", "started_at": "…"},
+  "run": {"model": "qwen3.5:4b", "since": "…", "count": 5},
+  "big_window": {"from": "23:00", "to": "06:00", "open": false}
+}
+```
+
+`current` and `run` are `null` when the GPU is idle.

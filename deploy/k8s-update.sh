@@ -43,6 +43,15 @@ for s in model-hub-db model-hub-app; do
     fi
 done
 
+# The GPU queue's key (seals queued requests at rest). Made here, on the
+# node, the first time; never printed. Losing it only loses requests in
+# flight, so it needs no backup.
+if ! $KUBECTL get secret model-hub-queue -n "$NS" >/dev/null 2>&1; then
+    printf '1:%s' "$(head -c 32 /dev/urandom | base64 -w0)" | $KUBECTL -n "$NS" create secret generic model-hub-queue \
+        --from-file=MODELHUB_BODY_KEYS=/dev/stdin >/dev/null
+    echo "Created Secret model-hub-queue (the GPU queue's key)"
+fi
+
 if ! $SKIP_BUILD; then
     args=()
     $REBUILD && args+=(--no-cache)

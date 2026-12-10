@@ -60,6 +60,10 @@ spec:
             - secretRef: { name: model-hub-app }
             # Made by host/install-wake-helper.sh, if you use Wake-on-LAN.
             - secretRef: { name: model-hub-wake, optional: true }
+            # MODELHUB_BODY_KEYS for the GPU queue; deploy/k8s-update.sh makes
+            # it on the node the first time. An overlay lists the models
+            # (MODELHUB_FAST_MODELS, MODELHUB_BIG_MODELS).
+            - secretRef: { name: model-hub-queue, optional: true }
           env:
             - { name: TZ, value: UTC }
           securityContext:
@@ -75,5 +79,6 @@ spec:
             periodSeconds: 30
             failureThreshold: 5
           resources:
-            requests: { memory: 24Mi, cpu: 10m }
-            limits: { memory: 256Mi, cpu: "1" }
+            # Queued requests and replies pass through memory (up to 4 + 32 MiB).
+            requests: { memory: 32Mi, cpu: 10m }
+            limits: { memory: 384Mi, cpu: "1" }

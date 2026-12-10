@@ -41,6 +41,17 @@ turn on the local GPU instead of calling the model server directly.
     up a cloud bill.
 - **Endpoint check:** no answer from Ollama means the machine is asleep. A
   refusal means it is awake but Ollama is down.
+- **GPU queue** (optional): apps queue their model calls (`POST
+  /api/requests`, or an OpenAI-compatible `/v1/chat/completions`), and
+  model-hub runs them one at a time.
+  - It groups requests by model to avoid swaps, by priority (interactive,
+    deadline, bulk).
+  - Big models run only in a nightly window.
+  - It wakes the machine when needed.
+  - Request bodies and results are encrypted at rest and deleted soon after
+    use.
+  - It's on when `MODELHUB_BODY_KEYS` and a model list are set; see
+    `main.go`.
 
 Integrating an app: [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
