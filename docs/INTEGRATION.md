@@ -272,7 +272,9 @@ the machine swaps models as rarely as it can, and it controls loading,
   - `model` is set to the request's model (a different `body.model` is a 400);
   - `stream` is always `false`;
   - `keep_alive` is model-hub's: 30 min for fast models, and big models are
-    unloaded when their run ends.
+    unloaded when their run ends. The kept model (`MODELHUB_KEEP_MODEL`)
+    stays in memory, and its `options.num_ctx` is raised to the shared size
+    (16384): asking for a larger one works, but costs a reload both ways.
 - **`priority`**:
   - `interactive`: a person is waiting, e.g. capture's first pass or a
     desk rerun;
@@ -339,7 +341,7 @@ OpenAI endpoint. Otherwise allow enough tokens.
     for another model. So does a `deadline` request within 30 minutes of its
     deadline.
   - `bulk` never interrupts.
-- **Big models** (gemma4:26b, qwen3.5:35b on the home setup) run only in the
+- **Big models** (qwen3.5:35b on the home setup) run only in the
   big-model window, 23:00–06:00. Outside it their requests wait, with `held`
   set. Each is unloaded as soon as its run ends.
 - **Asleep:** if the GPU machine is asleep, the queue wakes it and waits.

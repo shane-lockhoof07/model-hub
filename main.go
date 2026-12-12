@@ -16,6 +16,11 @@
 //	MODELHUB_FAST_MODELS   models the queue serves at any time, e.g. qwen3.5:4b,qwen3.5:9b
 //	MODELHUB_BIG_MODELS    models it serves only in the big-model window
 //	MODELHUB_BIG_WINDOW    that window, local time (default 23:00-06:00)
+//	MODELHUB_KEEP_MODEL    a fast model to keep in memory all the time; the machine
+//	                       stays awake while it is (optional)
+//	MODELHUB_KEEP_CONTEXT  the context size every call to it gets (default 16384). Set
+//	                       OLLAMA_CONTEXT_LENGTH to the same on the machine: calls through
+//	                       /v1 can't carry a size, and a different one means a reload.
 //	TZ                     time zone for timestamps (default: the system's)
 package main
 
@@ -27,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -185,8 +191,20 @@ func newQueue(st *store.Store, srv *api.Server, ollamaURL string, log *slog.Logg
 		return nil, fmt.Errorf("MODELHUB_BIG_WINDOW: %w", err)
 	}
 	m := queue.Models{Fast: fast, Big: big, Window: w, Loc: time.Local}
-	log.Info("GPU queue on", "fast", len(fast), "big", len(big), "big_window", w.String())
-	return queue.NewWorker(st, keys, m, ollamaURL, srv.Ollama, srv.Waker, log), nil
+	size := 16384
+	if v := os.Getenv("MODELHUB_KEEP_CONTEXT"); v != "" {
+		if size, err = strconv.Atoi(v); err != nil {
+			return nil, fmt.Errorf("MODELHUB_KEEP_CONTEXT: %w", err)
+		}
+	}
+	keep, err := queue.NewKeep(os.Getenv("MODELHUB_KEEP_MODEL"), size, m)
+	if err != nil {
+		return nil, fmt.Errorf("MODELHUB_KEEP_MODEL: %w", err)
+	}
+	log.Info("GPU queue on", "fast", len(fast), "big", len(big), "big_window", w.String(), "keep", keep.Model)
+	q := queue.NewWorker(st, keys, m, ollamaURL, srv.Ollama, srv.Waker, log)
+	q.Keep = keep
+	return q, nil
 }
 
 func clientAdd(ctx context.Context, st *store.Store, args []string) error {

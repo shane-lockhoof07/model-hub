@@ -56,6 +56,13 @@ type Worker struct {
 	HTTP      *http.Client
 	Log       *slog.Logger
 	Now       func() time.Time
+	Keep      Keep // the model to leave in memory, if any
+
+	// Only the queue's own goroutine uses these.
+	keepHeld    bool      // the kept model was last told to stay
+	keepNext    time.Time // no new attempt to load it before this
+	lastOther   string    // the last other model this queue ran
+	lastOtherAt time.Time
 
 	mu      sync.Mutex
 	run     Run
@@ -197,6 +204,7 @@ func (w *Worker) Step(ctx context.Context) bool {
 			w.unload(ctx, run.Model)
 		}
 		w.setRun(Run{})
+		w.keepLoaded(ctx)
 		return false
 	}
 	if !w.machineUp(ctx) {
@@ -294,7 +302,11 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 	model, _ := json.Marshal(q.Model)
 	body["model"] = model
 	body["stream"] = json.RawMessage("false")
-	if q.Endpoint != "openai_chat" {
+	switch {
+	case q.Endpoint == "openai_chat":
+	case q.Model == w.Keep.Model:
+		w.Keep.keepBody(body)
+	default:
 		keep := FastKeep
 		if w.Models.IsBig(q.Model) {
 			keep = BigKeep
@@ -313,6 +325,7 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	start := w.now()
 	resp, err := w.HTTP.Do(req)
+	w.ran(q.Model, q.Endpoint)
 	if err != nil {
 		switch {
 		case ctx.Err() != nil: // shutting down: the request resumes on restart
