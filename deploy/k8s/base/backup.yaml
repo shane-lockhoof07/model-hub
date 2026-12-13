@@ -44,7 +44,11 @@ spec:
                   # until then Postgres refuses it. Wait up to a minute.
                   i=0
                   until pg_isready -q -h postgres -U modelhub -d modelhub; do
-                    i=$((i + 1)); [ "$i" -ge 30 ] && break
+                    i=$((i + 1))
+                    if [ "$i" -ge 30 ]; then
+                      echo "database not reachable after ~60s" >&2
+                      exit 1
+                    fi
                     sleep 2
                   done
                   echo "database reachable after ~$((i * 2))s"
