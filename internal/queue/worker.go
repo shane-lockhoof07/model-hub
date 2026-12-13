@@ -76,6 +76,10 @@ func NewWorker(st *store.Store, keys *crypto.Keyring, m Models, ollamaURL string
 		HTTP: &http.Client{}, Log: log, waiters: map[int64][]chan struct{}{}, kick: make(chan struct{}, 1)}
 }
 
+// Clock is the worker's time (its Now hook, or the real time): what the
+// API must use to say whether a request is held by the big-model window.
+func (w *Worker) Clock() time.Time { return w.now() }
+
 func (w *Worker) now() time.Time {
 	if w.Now != nil {
 		return w.Now()

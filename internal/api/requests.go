@@ -205,7 +205,7 @@ func (s *Server) requestOut(ctx context.Context, q store.Request, withResult boo
 		if n, err := s.Store.Position(ctx, q.ID); err == nil {
 			out.Position = &n
 		}
-		now := time.Now()
+		now := s.Queue.Clock()
 		switch {
 		case q.NotBefore != nil && q.NotBefore.After(now):
 			out.Held = "not_before"
@@ -420,6 +420,7 @@ func (s *Server) queueSummary(ctx context.Context, now time.Time) (*QueueSummary
 	if s.Queue == nil {
 		return nil, nil
 	}
+	now = s.Queue.Clock() // the queue's own time decides what is held
 	queued, err := s.Store.Queued(ctx)
 	if err != nil {
 		return nil, err
