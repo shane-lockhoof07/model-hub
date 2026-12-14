@@ -21,6 +21,11 @@
 //	MODELHUB_KEEP_CONTEXT  the context size every call to it gets (default 16384). Set
 //	                       OLLAMA_CONTEXT_LENGTH to the same on the machine: calls through
 //	                       /v1 can't carry a size, and a different one means a reload.
+//	MODELHUB_UPDATER_URL, MODELHUB_UPDATER_TOKEN
+//	                       an app-updater to ask about new releases (optional)
+//	MODELHUB_UPDATE_COMMAND
+//	                       how to update this install, shown with a new release;
+//	                       {version} is filled in
 //	TZ                     time zone for timestamps (default: the system's)
 package main
 
@@ -40,8 +45,12 @@ import (
 	"model-hub/internal/crypto"
 	"model-hub/internal/probe"
 	"model-hub/internal/queue"
+	"model-hub/internal/release"
 	"model-hub/internal/store"
 )
+
+// version is set when a release is built (-ldflags "-X main.version=v1.2.3").
+var version = "dev"
 
 const usage = `model-hub: the home's AI job log
 
@@ -54,6 +63,7 @@ const usage = `model-hub: the home's AI job log
         demo    a viewer that gets synthetic data (for building screens)
   model-hub clients                                 list clients
   model-hub client-revoke <name>
+  model-hub version
 `
 
 func main() {
@@ -68,6 +78,10 @@ func main() {
 	cmd, args := os.Args[1], os.Args[2:]
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		fmt.Print(usage)
+		return
+	}
+	if cmd == "version" {
+		fmt.Println(version)
 		return
 	}
 	url := os.Getenv("MODELHUB_DATABASE_URL")
@@ -105,7 +119,11 @@ func main() {
 }
 
 func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
-	srv := &api.Server{Store: st, Demo: api.NewDemo(), Log: log}
+	rel := &release.Checker{Version: version, Repo: "https://github.com/shane-lockhoof07/model-hub",
+		URL: os.Getenv("MODELHUB_UPDATER_URL"), Token: os.Getenv("MODELHUB_UPDATER_TOKEN"),
+		Command: os.Getenv("MODELHUB_UPDATE_COMMAND")}
+	go rel.Run(ctx, func(err error) { log.Warn("asking the updater", "err", err) })
+	srv := &api.Server{Store: st, Demo: api.NewDemo(), Log: log, Release: rel.Notice}
 	if u := os.Getenv("MODELHUB_OLLAMA_URL"); u != "" {
 		srv.Ollama = probe.NewOllama(u)
 		go srv.Ollama.Run(ctx, 30*time.Second)
@@ -154,7 +172,7 @@ func serve(ctx context.Context, log *slog.Logger, st *store.Store) error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", addr)
+		log.Info("listening", "version", version, "addr", addr)
 		errc <- hs.ListenAndServe()
 	}()
 	select {

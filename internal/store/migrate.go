@@ -39,6 +39,11 @@ type migration struct {
 // a failure half way through a file leaves neither the partial schema nor a
 // row claiming it succeeded. Postgres supports transactional DDL, which is
 // what makes that possible.
+//
+// Versions this build doesn't know are left alone: after a failed update the
+// previous version runs on a database the new one has changed. So a migration
+// must leave the previous release working: add first, and remove or rename in
+// a later release. .github/older-version.sh checks it before every release.
 func Migrate(conn *sql.DB) error {
 	if _, err := conn.Exec(schemaMigrationsDDL); err != nil {
 		return fmt.Errorf("creating schema_migrations: %w", err)

@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
+    branches: ["**"] # tags: release.yml calls this workflow
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -35,6 +37,15 @@ jobs:
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       # -p 1: the database tests share one database and reset it.
       - run: go test -p 1 -race ./...
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build it, use it, and start it again on its own database
+        run: |
+          docker build -t model-hub:ci .
+          bash .github/older-version.sh model-hub=model-hub:ci -- model-hub=model-hub:ci
 
   manifests:
     runs-on: ubuntu-latest
