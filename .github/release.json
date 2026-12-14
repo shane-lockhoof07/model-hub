@@ -1,0 +1,5 @@
+{
+  "images": [{ "name": "model-hub", "context": ".", "check": ["version"] }],
+  "manual_steps": ["deploy/k8s/base", "deploy/k8s/secrets.example.yaml", "host"],
+  "schema": ["internal/store/migrations"]
+}

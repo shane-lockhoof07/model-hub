@@ -70,6 +70,32 @@ Kubernetes (k3s): `deploy/k8s/base` and `deploy/k8s-update.sh`. They cover
 Pod Security `restricted`, default-deny NetworkPolicies (apps opt in with the
 namespace label `model-hub.client: "true"`), its own Postgres and nightly dumps.
 
+## Update
+
+Each [release](https://github.com/shane-lockhoof07/model-hub/releases) comes as an image for PCs
+and ARM boards, `ghcr.io/shane-lockhoof07/model-hub`. `model-hub version` prints the version that
+runs, and `GET /api/summary` has it too.
+
+model-hub has no web page, so there is no Update button. In Kubernetes:
+
+```bash
+kubectl -n model-hub create job --from=cronjob/db-backup before-update   # wait for it
+git fetch --tags && git checkout v1.1.0
+deploy/k8s-update.sh --version v1.1.0 --overlay path/to/overlay
+```
+
+Without `--version` the script applies the manifests and keeps the version that runs. If the
+release changed `host/`, run `host/install-wake-helper.sh` again as well. Elsewhere: dump the
+database with `pg_dump`, then start the new image. The version before also runs on a database the
+new one has changed, so you can go back one release.
+
+To have the summary name new releases, run an
+[app-updater](https://github.com/shane-lockhoof07/updater) in the cluster, list the Deployment
+`model-hub` with `db-backup` as `backup_cronjob`, and give this app Secret `modelhub-updater` with
+`MODELHUB_UPDATER_URL` and `MODELHUB_UPDATER_TOKEN`, plus egress to it in your overlay. Set
+`MODELHUB_UPDATE_COMMAND` to your own command (`{version}` is filled in) and a screen can show it.
+model-hub only reads from the updater; a Role with only `get` on the Deployment keeps it that way.
+
 ## Development
 
 ```bash

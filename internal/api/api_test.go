@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"model-hub/internal/probe"
+	"model-hub/internal/release"
 	"model-hub/internal/store"
 )
 
@@ -408,6 +409,18 @@ func TestWake(t *testing.T) {
 	up.Store(true)
 	if code, out := e.do(e.viewer, "POST", "/api/wake", nil); code != 200 || out["state"] != "up" {
 		t.Fatalf("awake: %d %v", code, out)
+	}
+}
+
+func TestSummaryNamesNewRelease(t *testing.T) {
+	e := setup(t)
+	viewer := e.viewer
+	if e.summary(viewer).Release != nil {
+		t.Error("a release without anyone to say so")
+	}
+	e.srv.Release = func() release.Notice { return release.Notice{Version: "v1.0.0", Latest: "v1.1.0"} }
+	if r := e.summary(viewer).Release; r == nil || r.Version != "v1.0.0" || r.Latest != "v1.1.0" {
+		t.Errorf("%+v", r)
 	}
 }
 

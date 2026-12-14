@@ -1,0 +1,203 @@
+# Pushing a tag like v1.2.3 (on a commit that is on main) runs CI, builds the
+# images natively for amd64 and arm64, checks that the previous release still
+# runs on a database this one has changed, publishes the images as
+# ghcr.io/<owner>/<name>:v1.2.3 and creates the GitHub release, with an
+# update.json for updaters (.github/update-json.sh).
+#
+#   git tag -a v1.2.3 -m "v1.2.3" && git push origin v1.2.3
+#
+# A version is never published twice. v1.2.3-rc.1 is a pre-release and leaves
+# :latest where it was.
+#
+# The same file in every app; what differs is in .github/release.json (the
+# images) and .github/older-version.sh.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.config.outputs.images }}
+      previous: ${{ steps.previous.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is a version, and its commit is on main
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
+            { echo "::error::$GITHUB_REF_NAME is not like v1.2.3"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+      - name: It isn't released yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$GITHUB_REF_NAME is already published; use a new version"; exit 1
+          fi
+      - name: Find the release before this one
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The newest full release below this version.
+          releases="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')"
+          core="${GITHUB_REF_NAME%%-*}"
+          previous="$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$releases" || true; echo "$core"; } | sort -uV | grep -xF -B1 "$core" | grep -vxF "$core" || true)"
+          echo "previous: ${previous:-none}"
+          echo "version=$previous" >> "$GITHUB_OUTPUT"
+      - name: Read the list of images
+        id: config
+        run: echo "images=$(jq -ce '.images | select(length > 0)' .github/release.json)" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: [check, ci]
+    strategy:
+      matrix:
+        image: ${{ fromJSON(needs.check.outputs.images) }}
+        platform:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    name: image (${{ matrix.image.name }}, ${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      NAME: ${{ matrix.image.name }}
+      ARCH: ${{ matrix.platform.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Sign in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push, by digest only
+        env:
+          CONTEXT: ${{ matrix.image.context }}
+          TARGET: ${{ matrix.image.target }}
+        run: |
+          docker buildx create --use
+          docker buildx build "$CONTEXT" \
+            ${TARGET:+--target "$TARGET"} \
+            --platform "linux/$ARCH" \
+            --provenance=false \
+            --build-arg "VERSION=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --output "type=image,name=$REGISTRY/$NAME,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file meta.json
+          mkdir digests
+          jq -er '."containerimage.digest"' meta.json > "digests/$NAME.$ARCH"
+      - name: The image runs and knows its version
+        env:
+          CHECK: ${{ toJSON(matrix.image.check) }}
+        run: |
+          mapfile -t check < <(jq -r '.[]' <<<"$CHECK")
+          test "$(docker run --rm "$REGISTRY/$NAME@$(cat "digests/$NAME.$ARCH")" "${check[@]}")" = "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.image.name }}-${{ matrix.platform.arch }}
+          path: digests
+          if-no-files-found: error
+          retention-days: 7
+
+  # A failed update puts the previous version back and leaves the database, so
+  # that version has to run on what this one made of it.
+  older-version:
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      PREVIOUS: ${{ needs.check.outputs.previous }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: digests
+          merge-multiple: true
+      - name: The previous release runs on this one's database
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ -f .github/older-version.sh ]] || { echo "this app has no database"; exit 0; }
+          [[ -n "$PREVIOUS" ]] || { echo "this is the first release"; exit 0; }
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          old=() new=()
+          for name in $(jq -r '.images[].name' .github/release.json); do
+            old+=("$name=$REGISTRY/$name:$PREVIOUS")
+            new+=("$name=$REGISTRY/$name@$(cat "digests/$name.amd64")")
+          done
+          bash .github/older-version.sh "${old[@]}" -- "${new[@]}"
+
+  publish:
+    needs: [check, image, older-version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      PREVIOUS: ${{ needs.check.outputs.previous }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: digests
+          merge-multiple: true
+      - name: Sign in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Tag the images for both architectures
+        run: bash .github/publish-images.sh "$REGISTRY" "$GITHUB_REF_NAME" digests > images
+      - name: Describe the release for updaters
+        run: |
+          mapfile -t images < images
+          bash .github/update-json.sh "$GITHUB_REF_NAME" "$PREVIOUS" "${images[@]}" > update.json
+          cat update.json
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(--verify-tag --generate-notes --title "$GITHUB_REF_NAME")
+          [[ "$GITHUB_REF_NAME" != *-* ]] || args+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" update.json -R "$GITHUB_REPOSITORY" "${args[@]}"
+      # Last, so that :latest never names a version without a release.
+      - name: Move :latest
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          while IFS= read -r image; do
+            ref="${image#*=}"
+            docker buildx imagetools create -t "${ref%@*}:latest" "$ref"
+          done < images

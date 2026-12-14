@@ -38,7 +38,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       initContainers:
         - name: migrate
-          image: localhost:32000/model-hub:latest
+          image: ghcr.io/shane-lockhoof07/model-hub:latest
           args: ["migrate"]
           envFrom:
             - secretRef: { name: model-hub-app }
@@ -51,7 +51,7 @@ spec:
             limits: { memory: 128Mi, cpu: 500m }
       containers:
         - name: model-hub
-          image: localhost:32000/model-hub:latest
+          image: ghcr.io/shane-lockhoof07/model-hub:latest
           imagePullPolicy: Always
           args: ["serve"]
           ports:
@@ -64,6 +64,10 @@ spec:
             # it on the node the first time. An overlay lists the models
             # (MODELHUB_FAST_MODELS, MODELHUB_BIG_MODELS).
             - secretRef: { name: model-hub-queue, optional: true }
+            # MODELHUB_UPDATER_URL and MODELHUB_UPDATER_TOKEN, to be told about
+            # new releases (github.com/shane-lockhoof07/updater). Optional;
+            # needs egress to it in an overlay.
+            - secretRef: { name: modelhub-updater, optional: true }
           env:
             - { name: TZ, value: UTC }
           securityContext:

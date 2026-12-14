@@ -19,6 +19,7 @@ import (
 
 	"model-hub/internal/probe"
 	"model-hub/internal/queue"
+	"model-hub/internal/release"
 	"model-hub/internal/store"
 )
 
@@ -37,6 +38,8 @@ type Server struct {
 	Queue  *queue.Worker // nil: no GPU queue
 	Demo   *Demo
 	Log    *slog.Logger
+	// Release gives the version and whether there is a newer one.
+	Release func() release.Notice
 }
 
 func (s *Server) Handler() http.Handler {
@@ -129,6 +132,8 @@ type Summary struct {
 	Waiting     Waiting          `json:"waiting"`
 	// The GPU queue; absent when the queue is off.
 	Queue *QueueSummary `json:"queue,omitempty"`
+	// model-hub's own version, and a newer one if there is.
+	Release *release.Notice `json:"release,omitempty"`
 }
 
 type RunningJob struct {
@@ -244,6 +249,10 @@ func (s *Server) Build(ctx context.Context) (Summary, error) {
 	}
 	if sum.Queue, err = s.queueSummary(ctx, now); err != nil {
 		return sum, err
+	}
+	if s.Release != nil {
+		n := s.Release()
+		sum.Release = &n
 	}
 	return sum, nil
 }

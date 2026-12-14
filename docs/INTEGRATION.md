@@ -393,3 +393,21 @@ For example, aider: `OPENAI_API_BASE=http://<model-hub>:8080/v1`,
 ```
 
 `current` and `run` are `null` when the GPU is idle.
+
+## model-hub's own version
+
+`GET /api/summary` has a `release` object with the version that runs. When an
+app-updater is set up and knows a newer release, it also has `latest`, and
+`command` if one is configured:
+
+```json
+"release": {
+  "version": "v1.0.0",
+  "latest": "v1.1.0",
+  "command": "update.sh --version v1.1.0",
+  "notes_url": "https://github.com/…/releases/tag/v1.1.0",
+  "guide_url": "https://github.com/…#update"
+}
+```
+
+It is information for a person: nothing here can start an update.
