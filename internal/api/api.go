@@ -28,6 +28,7 @@ const (
 	Window         = 24 * time.Hour
 	UnresolvedDays = 7
 	MaxFailedList  = 20
+	MaxDismiss     = 100
 	ClaimHold      = 5 * time.Minute
 )
 
@@ -47,6 +48,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /healthz", s.health)
 	m.HandleFunc("GET /api/summary", s.auth(s.summary, "app", "viewer", "demo"))
 	m.HandleFunc("POST /api/jobs/{id}/rerun", s.auth(s.rerun, "viewer", "demo"))
+	m.HandleFunc("POST /api/jobs/dismiss", s.auth(s.dismiss, "viewer", "demo"))
 	m.HandleFunc("POST /api/run-now", s.auth(s.runNow, "viewer", "demo"))
 	m.HandleFunc("POST /api/wake", s.auth(s.wake, "app", "viewer", "demo"))
 	m.HandleFunc("POST /api/requests", s.authLimit(MaxRequestBody, s.createRequest, "app"))
@@ -294,6 +296,32 @@ func (s *Server) rerun(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"rerun": store.RerunState{
 		State: "queued", Where: a.Target, RequestedAt: a.RequestedAt}})
+}
+
+// dismiss takes failed jobs off the unresolved list: {"ids": [412, 371]}.
+func (s *Server) dismiss(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs []int64 `json:"ids"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if len(in.IDs) == 0 || len(in.IDs) > MaxDismiss {
+		writeErr(w, http.StatusBadRequest, "ids must list 1 to 100 jobs")
+		return
+	}
+	if client(r).Role == "demo" {
+		writeJSON(w, http.StatusOK, map[string]any{"dismissed": s.Demo.Dismiss(time.Now(), in.IDs)})
+		return
+	}
+	n, err := s.Store.DismissJobs(r.Context(), in.IDs)
+	if err != nil {
+		s.Log.Error("dismiss", "err", err)
+		writeErr(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	s.Log.Info("failures dismissed", "count", n, "by", client(r).Name)
+	writeJSON(w, http.StatusOK, map[string]any{"dismissed": n})
 }
 
 func (s *Server) rerunErr(w http.ResponseWriter, err error) {

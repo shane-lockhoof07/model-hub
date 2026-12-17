@@ -7,7 +7,8 @@ A screen can then show:
 
 - how many ran in the last 24 hours, and how many failed;
 - whether the GPU machine is awake and which model it has loaded;
-- a **rerun locally** or **rerun in the cloud** button for each failed job.
+- a **rerun locally** or **rerun in the cloud** button for each failed job;
+- a way to dismiss failures you have seen (`POST /api/jobs/dismiss`).
 
 Apps pick reruns up by polling, so model-hub never reaches into an app. It
 stores no prompts or outputs, only the log.

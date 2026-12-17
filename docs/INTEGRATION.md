@@ -321,12 +321,13 @@ the call up to that many seconds (max 120) until the request finishes.
   - `404: model "x" not found`;
   - `timed out after 10m0s`;
   - `model server unreachable` (after 3 tries);
+  - `app stopped waiting after 5m0s` (OpenAI endpoint only);
   - `expired: queued for 36 h`.
 
 `DELETE /api/requests/{id}` withdraws a queued request: 204, or 409
 `not_queued` once it has started. Its job leaves the log, since it never ran.
 
-**Thinking models** (qwen3.5): they think before answering by default, and
+**Thinking models** (qwen3.5, gemma4): they think before answering by default, and
 thinking counts against the token limit. For short answers turn it off:
 `"think": false` in an Ollama body, `"reasoning_effort": "none"` on the
 OpenAI endpoint. Otherwise allow enough tokens.
@@ -362,14 +363,20 @@ OpenAI endpoint. Otherwise allow enough tokens.
 `POST /v1/chat/completions` with `Authorization: Bearer <app token>`. It
 queues the call and **answers when it has run**, holding the connection up to
 60 minutes. If the client gives up, a request that hasn't started is
-withdrawn.
+withdrawn, and one that is running is stopped: its job fails with
+`app stopped waiting after 5m0s`.
 
 - Priority: header `X-Model-Hub-Priority` (`interactive` or `bulk`, the
   default).
 - Job kind: header `X-Model-Hub-Kind` (default `chat`).
+- Thinking: header `X-Model-Hub-Reasoning` (`none`, `low`, `medium` or `high`)
+  sets `reasoning_effort`, for tools that can only send headers. A request's
+  own `reasoning_effort` wins. Without either, a thinking model thinks, which
+  can take ten times as long.
 - `stream: true` works, but the whole reply arrives as one chunk.
 - Set the client's timeout to at least the wait you'll accept. A bulk call at
-  night may queue behind a big-model run.
+  night may queue behind a big-model run. Calls sent at the same time run one
+  after the other, so the last one waits for all of them.
 - `GET /v1/models` lists the models.
 
 For example, aider: `OPENAI_API_BASE=http://<model-hub>:8080/v1`,

@@ -456,3 +456,41 @@ func TestDemo(t *testing.T) {
 		t.Fatal("demo saw a real job")
 	}
 }
+
+func TestDismiss(t *testing.T) {
+	e := setup(t)
+	if code, _ := e.do(e.app, "PUT", "/api/heartbeat", map[string]any{"waiting": 0, "reruns": true}); code >= 300 {
+		t.Fatalf("heartbeat: %d", code)
+	}
+	a, b, c, ok := e.job("failed", nil), e.job("failed", nil), e.job("failed", nil), e.job("done", nil)
+	if code, _ := e.do(e.viewer, "POST", path("/api/jobs/%d/rerun", c), map[string]any{"where": "local"}); code != 202 {
+		t.Fatalf("rerun: %d", code)
+	}
+	dismiss := func(token string, ids ...int64) (int, any) {
+		code, out := e.do(token, "POST", "/api/jobs/dismiss", map[string]any{"ids": ids})
+		return code, out["dismissed"]
+	}
+	if code, _ := dismiss(e.app, a); code != 403 {
+		t.Errorf("an app dismissing: %d", code)
+	}
+	if code, _ := dismiss(e.viewer); code != 400 {
+		t.Errorf("no ids: %d", code)
+	}
+	// The job being rerun stays; one that didn't fail and an unknown id are skipped.
+	if code, n := dismiss(e.viewer, a, c, ok, 9999); code != 200 || n != 1.0 {
+		t.Fatalf("dismiss: %d %v", code, n)
+	}
+	s := e.summary(e.viewer)
+	if len(s.Failed) != 2 || s.FailedMore != 0 || s.Failed[0].ID != c || s.Failed[1].ID != b {
+		t.Fatalf("left: %+v", s.Failed)
+	}
+	if s.Counts.Failed != 3 {
+		t.Errorf("the counts are history and stay: %+v", s.Counts)
+	}
+	if code, n := dismiss(e.viewer, a); code != 200 || n != 0.0 {
+		t.Errorf("again: %d %v", code, n)
+	}
+	if code, n := dismiss(e.demo, 412); code != 200 || n != 1.0 || len(e.summary(e.demo).Failed) != 3 {
+		t.Errorf("demo: %d %v", code, n)
+	}
+}

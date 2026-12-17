@@ -337,3 +337,114 @@ func TestOpenAICompatible(t *testing.T) {
 		t.Fatalf("by app: %+v", by)
 	}
 }
+
+// A client that hangs up frees the GPU: its running request stops, and the
+// ones it still had in the queue are withdrawn.
+func TestOpenAIClientGone(t *testing.T) {
+	e := setup(t)
+	_, w, _ := withQueue(t, e)
+	started, stopped := make(chan struct{}), make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(stopped)
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	w.OllamaURL = slow.URL
+	hub := httptest.NewServer(e.srv.Handler()) // a real connection, to hang up
+	defer hub.Close()
+
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	var clients sync.WaitGroup
+	call := func() {
+		defer clients.Done()
+		r, _ := http.NewRequestWithContext(ctx, "POST", hub.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"qwen3.5:4b","messages":[{"role":"user","content":"hi"}]}`))
+		r.Header.Set("Authorization", "Bearer "+e.app)
+		if resp, err := http.DefaultClient.Do(r); err == nil {
+			resp.Body.Close()
+			t.Error("the call should have been cut off")
+		}
+	}
+	waitFor := func(what, q string, want int) {
+		t.Helper()
+		n := -1
+		for range 200 {
+			if err := e.st.QueryRowForTests(context.Background(), q, nil, &n); err != nil {
+				t.Fatal(err)
+			}
+			if n == want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("%s: %d, want %d", what, n, want)
+	}
+	clients.Add(2)
+	go call()
+	go call()
+	waitFor("queued", `SELECT count(*) FROM requests WHERE state = 'queued'`, 2)
+	done := make(chan bool)
+	go func() { done <- w.Step(context.Background()) }()
+	<-started
+	hangUp()
+	clients.Wait()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the model server kept working for a client that left")
+	}
+	<-done
+	waitFor("withdrawn", `SELECT count(*) FROM requests WHERE state = 'canceled'`, 1)
+	s := e.summary(e.viewer)
+	if len(s.Failed) != 1 || !strings.HasPrefix(s.Failed[0].Error, "app stopped waiting after ") || s.Counts.Running != 0 || s.Counts.Queued != 0 {
+		t.Fatalf("summary: %+v %+v", s.Failed, s.Counts)
+	}
+	if w.Abort(1) {
+		t.Error("nothing runs any more")
+	}
+}
+
+func TestOpenAIReasoningHeader(t *testing.T) {
+	e := setup(t)
+	_, w, _ := withQueue(t, e)
+	got := make(chan any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		got <- b["reasoning_effort"]
+		io.WriteString(rw, `{"choices":[]}`)
+	}))
+	defer srv.Close()
+	w.OllamaURL = srv.URL
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go w.Run(ctx)
+	send := func(header, extra string) int {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"qwen3.5:4b","messages":[]`+extra+`}`))
+		r.Header.Set("Authorization", "Bearer "+e.app)
+		r.Header.Set("X-Model-Hub-Reasoning", header)
+		rec := httptest.NewRecorder()
+		e.srv.Handler().ServeHTTP(rec, r)
+		return rec.Code
+	}
+	for _, c := range []struct {
+		header, extra string
+		want          any
+	}{{"none", "", "none"}, {"", "", nil}, {"none", `,"reasoning_effort":"low"`, "low"}} {
+		if code := send(c.header, c.extra); code != 200 {
+			t.Fatalf("%+v: %d", c, code)
+		}
+		if v := <-got; v != c.want {
+			t.Errorf("%+v: the model server got %v", c, v)
+		}
+	}
+	if code := send("off", ""); code != 400 {
+		t.Errorf("unknown effort: %d", code)
+	}
+}

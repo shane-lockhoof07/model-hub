@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"regexp"
 	"sort"
 	"strconv"
@@ -243,8 +244,9 @@ func openAIErr(w http.ResponseWriter, status int, msg string) {
 
 // POST /v1/chat/completions: queues the call and answers when it has run.
 // Priority and job kind come from the X-Model-Hub-Priority and
-// X-Model-Hub-Kind headers (bulk and chat by default). stream=true is
-// answered with the whole reply as a single chunk.
+// X-Model-Hub-Kind headers (bulk and chat by default), and
+// X-Model-Hub-Reasoning sets reasoning_effort for tools that can't. stream=true
+// is answered with the whole reply as a single chunk.
 func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 	if s.Queue == nil {
 		openAIErr(w, http.StatusServiceUnavailable, "the model-hub queue is not configured")
@@ -262,6 +264,13 @@ func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(raw, &head) != nil {
 		openAIErr(w, http.StatusBadRequest, "unreadable JSON")
 		return
+	}
+	if effort := r.Header.Get("X-Model-Hub-Reasoning"); effort != "" {
+		if !slices.Contains([]string{"none", "low", "medium", "high"}, effort) {
+			openAIErr(w, http.StatusBadRequest, "X-Model-Hub-Reasoning must be none, low, medium or high")
+			return
+		}
+		raw = withEffort(raw, effort)
 	}
 	in := requestIn{Model: head.Model, Endpoint: "openai_chat", Priority: r.Header.Get("X-Model-Hub-Priority"),
 		Kind: r.Header.Get("X-Model-Hub-Kind"), Body: raw}
@@ -292,12 +301,12 @@ func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 		case <-ch:
 		case <-time.After(MaxSyncWait):
 			s.Queue.Forget(q.ID, ch)
-			_ = s.Store.CancelRequest(context.Background(), client(r).ID, q.ID)
-			openAIErr(w, http.StatusGatewayTimeout, "still queued after 60 minutes; withdrawn")
+			s.withdraw(client(r).ID, q.ID)
+			openAIErr(w, http.StatusGatewayTimeout, "not finished after 60 minutes; withdrawn")
 			return
 		case <-r.Context().Done():
 			s.Queue.Forget(q.ID, ch)
-			_ = s.Store.CancelRequest(context.Background(), client(r).ID, q.ID) // only if still queued
+			s.withdraw(client(r).ID, q.ID)
 			return
 		}
 	}
@@ -327,6 +336,35 @@ func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAsStream(w, out.Result)
+}
+
+// withEffort sets reasoning_effort in a request that doesn't have its own.
+func withEffort(raw []byte, effort string) []byte {
+	var body map[string]json.RawMessage
+	if json.Unmarshal(raw, &body) != nil || body == nil {
+		return raw // refused later, with a better message
+	}
+	if _, ok := body["reasoning_effort"]; ok {
+		return raw
+	}
+	body["reasoning_effort"], _ = json.Marshal(effort)
+	out, err := json.Marshal(body)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// withdraw drops a request nobody waits for any more. Its result could never
+// be collected, so if it is already running it is stopped, which frees the
+// GPU for the next one.
+func (s *Server) withdraw(appID, id int64) {
+	// Twice: a running request may have just gone back to the queue.
+	for range 2 {
+		if s.Store.CancelRequest(context.Background(), appID, id) == nil || s.Queue.Abort(id) {
+			return
+		}
+	}
 }
 
 // writeAsStream sends a whole chat completion as one server-sent chunk.

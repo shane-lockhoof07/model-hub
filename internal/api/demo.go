@@ -1,6 +1,7 @@
 package api
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 type Demo struct {
 	mu      sync.Mutex
 	reruns  map[int64]demoRerun
+	gone    map[int64]bool // dismissed
 	runNow  time.Time
 	lastHit time.Time
 }
@@ -25,7 +27,7 @@ type demoRerun struct {
 	at    time.Time
 }
 
-func NewDemo() *Demo { return &Demo{reruns: map[int64]demoRerun{}} }
+func NewDemo() *Demo { return &Demo{reruns: map[int64]demoRerun{}, gone: map[int64]bool{}} }
 
 type demoFailure struct {
 	id       int64
@@ -46,6 +48,7 @@ var demoFailures = []demoFailure{
 func (d *Demo) touch(now time.Time) {
 	if now.Sub(d.lastHit) > 10*time.Minute {
 		d.reruns = map[int64]demoRerun{}
+		d.gone = map[int64]bool{}
 		d.runNow = time.Time{}
 	}
 	d.lastHit = now
@@ -65,6 +68,9 @@ func (d *Demo) Summary(now time.Time) Summary {
 	sum.Running = append(sum.Running, RunningJob{ID: 415, App: "capture", Kind: "sort", Provider: "ollama",
 		Model: "qwen3.5:4b", State: "running", StartedAt: &started})
 	for _, f := range demoFailures {
+		if d.gone[f.id] {
+			continue
+		}
 		at := now.Add(-f.ago)
 		fj := FailedJob{ID: f.id, App: "capture", Kind: f.kind, Provider: f.provider, Model: f.model,
 			Error: f.err, FailedAt: &at, CanRerun: CanRerun{Local: true, Cloud: true}}
@@ -133,6 +139,21 @@ func (d *Demo) Rerun(now time.Time, id int64, where string) (store.RerunState, e
 	}
 	d.reruns[id] = demoRerun{where: where, at: now}
 	return store.RerunState{State: "queued", Where: where, RequestedAt: now.Truncate(time.Second)}, nil
+}
+
+// Dismiss takes the jobs off the list, except one that is being rerun.
+func (d *Demo) Dismiss(now time.Time, ids []int64) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.touch(now)
+	n := 0
+	for _, f := range demoFailures {
+		if _, rerun := d.reruns[f.id]; !rerun && !d.gone[f.id] && slices.Contains(ids, f.id) {
+			d.gone[f.id] = true
+			n++
+		}
+	}
+	return n
 }
 
 func (d *Demo) RunNow(now time.Time) error {

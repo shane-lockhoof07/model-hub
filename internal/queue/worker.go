@@ -67,8 +67,16 @@ type Worker struct {
 	mu      sync.Mutex
 	run     Run
 	current *Current
+	active  *active // the request being run, from just before it starts
 	waiters map[int64][]chan struct{}
 	kick    chan struct{}
+}
+
+// active lets Abort reach the request in progress.
+type active struct {
+	id      int64
+	cancel  context.CancelFunc
+	aborted bool
 }
 
 func NewWorker(st *store.Store, keys *crypto.Keyring, m Models, ollamaURL string, p *probe.Ollama, wk *probe.Waker, log *slog.Logger) *Worker {
@@ -121,6 +129,25 @@ func (w *Worker) Forget(id int64, ch <-chan struct{}) {
 	} else {
 		w.waiters[id] = list
 	}
+}
+
+// Abort stops the request if it is the one running, because its client has
+// gone. False if it isn't running.
+func (w *Worker) Abort(id int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.active == nil || w.active.id != id {
+		return false
+	}
+	w.active.aborted = true
+	w.active.cancel()
+	return true
+}
+
+func (w *Worker) aborted(id int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.active != nil && w.active.id == id && w.active.aborted
 }
 
 func (w *Worker) notify(id int64) {
@@ -276,6 +303,22 @@ func OpenResult(keys *crypto.Keyring, id int64, sealed string) (string, error) {
 }
 
 func (w *Worker) exec(ctx context.Context, q store.Request) {
+	timeout := FastTimeout
+	if w.Models.IsBig(q.Model) {
+		timeout = BigTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	// Before it is marked running, so that Abort can't miss it.
+	w.mu.Lock()
+	w.active = &active{id: q.ID, cancel: cancel}
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.active = nil
+		w.mu.Unlock()
+	}()
+
 	sealed, err := w.Store.StartRequest(ctx, q.ID)
 	if errors.Is(err, store.ErrNotQueued) {
 		return
@@ -319,12 +362,6 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 	}
 	out, _ := json.Marshal(body)
 
-	timeout := FastTimeout
-	if w.Models.IsBig(q.Model) {
-		timeout = BigTimeout
-	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodPost, w.OllamaURL+paths[q.Endpoint], bytes.NewReader(out))
 	req.Header.Set("Content-Type", "application/json")
 	start := w.now()
@@ -334,6 +371,8 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 		switch {
 		case ctx.Err() != nil: // shutting down: the request resumes on restart
 			_ = w.Store.RequeueRequest(context.Background(), q.ID)
+		case w.aborted(q.ID):
+			w.finish(ctx, q.ID, false, 0, nil, abandoned(q))
 		case errors.Is(cctx.Err(), context.DeadlineExceeded):
 			w.finish(ctx, q.ID, false, 0, nil, fmt.Sprintf("timed out after %s", timeout))
 		case q.Attempts+1 < MaxAttempts:
@@ -350,6 +389,10 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResult+1))
+	if err != nil && w.aborted(q.ID) {
+		w.finish(ctx, q.ID, false, 0, nil, abandoned(q))
+		return
+	}
 	if err != nil {
 		w.finish(ctx, q.ID, false, resp.StatusCode, nil, "reading the reply: "+err.Error())
 		return
@@ -369,6 +412,12 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 	}
 	w.Log.Info("queue: done", "id", q.ID, "app", q.App, "model", q.Model, "took", w.now().Sub(start).Round(time.Millisecond))
 	w.finish(ctx, q.ID, true, resp.StatusCode, &res, "")
+}
+
+// abandoned says how long the app waited, in the queue and while it ran:
+// usually the app's own timeout.
+func abandoned(q store.Request) string {
+	return fmt.Sprintf("app stopped waiting after %s", time.Since(q.CreatedAt).Round(time.Second))
 }
 
 // ollamaError is the short form of a model server error, e.g.

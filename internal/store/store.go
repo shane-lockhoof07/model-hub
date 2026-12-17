@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 var (
@@ -378,6 +378,23 @@ func (s *Store) RequestRerun(ctx context.Context, viewerID, jobID int64, target 
 	return a, tx.Commit()
 }
 
+// DismissJobs takes failed jobs off the unresolved list without a rerun, and
+// returns how many it took off. Ids that aren't on the list (gone, resolved,
+// dismissed before) are skipped, and so is a job whose rerun is under way:
+// its outcome decides.
+func (s *Store) DismissJobs(ctx context.Context, ids []int64) (int, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs j SET dismissed_at = now(), updated_at = now()
+		WHERE j.id = ANY($1) AND j.state = 'failed' AND j.superseded_by IS NULL AND j.dismissed_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM actions x WHERE x.job_id = j.id AND x.state IN ('pending', 'claimed'))
+		  AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.rerun_of = j.id AND r.state IN ('queued', 'running'))`,
+		pq.Array(ids))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
 // RunNow asks every app with a backlog to work through it now. It returns
 // ErrNothingWaiting if no app reports one.
 func (s *Store) RunNow(ctx context.Context, viewerID int64) (int, error) {
@@ -534,11 +551,12 @@ type FailedJob struct {
 }
 
 // Unresolved lists failed jobs from the last `since` that no finished rerun
-// has replaced, newest first, and how many more there are.
+// has replaced and nobody has dismissed, newest first, and how many more
+// there are.
 func (s *Store) Unresolved(ctx context.Context, since time.Duration, limit int) ([]FailedJob, int, error) {
 	var total int
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM jobs
-		WHERE state = 'failed' AND superseded_by IS NULL AND finished_at > now() - $1 * interval '1 second'`,
+		WHERE state = 'failed' AND superseded_by IS NULL AND dismissed_at IS NULL AND finished_at > now() - $1 * interval '1 second'`,
 		since.Seconds()).Scan(&total); err != nil {
 		return nil, 0, err
 	}
@@ -553,7 +571,7 @@ func (s *Store) Unresolved(ctx context.Context, since time.Duration, limit int) 
 		LEFT JOIN LATERAL (SELECT state, provider, created_at FROM jobs
 			WHERE rerun_of = j.id AND state IN ('queued', 'running')
 			ORDER BY created_at DESC LIMIT 1) rj ON true
-		WHERE j.state = 'failed' AND j.superseded_by IS NULL
+		WHERE j.state = 'failed' AND j.superseded_by IS NULL AND j.dismissed_at IS NULL
 		  AND j.finished_at > now() - $1 * interval '1 second'
 		ORDER BY j.finished_at DESC LIMIT $2`, since.Seconds(), limit)
 	if err != nil {
