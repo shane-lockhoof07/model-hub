@@ -26,6 +26,12 @@ const (
 	BigTimeout  = 45 * time.Minute
 	FastKeep    = "30m" // keep_alive for fast models
 	BigKeep     = "15m" // big models are unloaded explicitly when their run ends
+
+	// BigLinger is how long a big model stays in memory after its last
+	// request when nothing else is queued. An app that sends one call at a
+	// time (an agent's next turn) needs a moment to send the next one, and
+	// loading the model again takes minutes.
+	BigLinger = time.Minute
 )
 
 var paths = map[string]string{
@@ -231,6 +237,9 @@ func (w *Worker) Step(ctx context.Context) bool {
 
 	pick, ok := Pick(items, run, w.Models, now)
 	if !ok {
+		if w.lingers(run, now) {
+			return false // Run looks again within seconds
+		}
 		if run.Model != "" && w.Models.IsBig(run.Model) {
 			w.unload(ctx, run.Model)
 		}
@@ -254,6 +263,14 @@ func (w *Worker) Step(ctx context.Context) bool {
 	w.setRun(run)
 	w.exec(ctx, byID[pick.ID])
 	return true
+}
+
+// lingers reports whether an idle queue should leave the run's big model in
+// memory a little longer. Not once its window has closed: then no request
+// for it could run anyway.
+func (w *Worker) lingers(run Run, now time.Time) bool {
+	return w.Models.IsBig(run.Model) && w.Models.Allowed(run.Model, now) &&
+		w.lastOther == run.Model && now.Sub(w.lastOtherAt) < BigLinger
 }
 
 func (w *Worker) setRun(r Run) {

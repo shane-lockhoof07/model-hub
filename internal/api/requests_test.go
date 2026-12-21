@@ -237,9 +237,64 @@ func TestBigModelWaitsForWindow(t *testing.T) {
 	if c := f.work(); len(c) != 1 || c[0].KeepAlive != "15m" {
 		t.Fatalf("big call: %+v", c)
 	}
-	// Nothing left for it: it is unloaded straight away.
+	// Nothing left for it: it stays a moment, then it is unloaded, once.
+	w.Step(context.Background())
+	if u := f.unloads(); len(u) != 0 {
+		t.Fatalf("unloaded straight away: %v", u)
+	}
+	*now = now.Add(queue.BigLinger)
+	w.Step(context.Background())
 	w.Step(context.Background())
 	if u := f.unloads(); len(u) != 1 || u[0] != "qwen3.5:35b" {
+		t.Fatalf("unloads: %v", u)
+	}
+}
+
+// An agent sends its next call only once it has the last answer: the big
+// model must still be in memory then, however many turns there are.
+func TestBigModelStaysBetweenTurns(t *testing.T) {
+	e := setup(t)
+	f, w, now := withQueue(t, e)
+	*now = now.Add(9*time.Hour + 30*time.Minute) // 23:30
+	for turn := range 5 {
+		e.enqueue(chat("qwen3.5:35b", "bulk", "turn"))
+		if !w.Step(context.Background()) {
+			t.Fatalf("turn %d did not run", turn)
+		}
+		w.Step(context.Background()) // the queue is empty between turns
+		*now = now.Add(queue.BigLinger - time.Second)
+		w.Step(context.Background())
+	}
+	if u := f.unloads(); len(u) != 0 {
+		t.Fatalf("unloaded between turns: %v", u)
+	}
+}
+
+func TestBigModelMakesWayForAnother(t *testing.T) {
+	e := setup(t)
+	f, w, now := withQueue(t, e)
+	*now = now.Add(9*time.Hour + 30*time.Minute) // 23:30
+	e.enqueue(chat("qwen3.5:35b", "bulk", "deep"))
+	w.Step(context.Background())
+	w.Step(context.Background())
+	e.enqueue(chat("qwen3.5:4b", "bulk", "quick"))
+	if !w.Step(context.Background()) {
+		t.Fatal("the other model must not wait for the big one to go")
+	}
+	if u := f.unloads(); len(u) != 1 || u[0] != "qwen3.5:35b" {
+		t.Fatalf("unloads: %v", u)
+	}
+}
+
+func TestBigModelGoesWhenItsWindowCloses(t *testing.T) {
+	e := setup(t)
+	f, w, now := withQueue(t, e)
+	*now = now.Add(15*time.Hour + 59*time.Minute + 50*time.Second) // 05:59:50
+	e.enqueue(chat("qwen3.5:35b", "bulk", "deep"))
+	w.Step(context.Background())
+	*now = now.Add(10 * time.Second) // 06:00
+	w.Step(context.Background())
+	if u := f.unloads(); len(u) != 1 {
 		t.Fatalf("unloads: %v", u)
 	}
 }

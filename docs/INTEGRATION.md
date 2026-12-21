@@ -344,7 +344,9 @@ OpenAI endpoint. Otherwise allow enough tokens.
   - `bulk` never interrupts.
 - **Big models** (qwen3.5:35b on the home setup) run only in the
   big-model window, 23:00–06:00. Outside it their requests wait, with `held`
-  set. Each is unloaded as soon as its run ends.
+  set. Each is unloaded a minute after its last request, or at once when
+  another model is queued or the window closes. So an app that sends one
+  call at a time doesn't pay for a reload on every call.
 - **Asleep:** if the GPU machine is asleep, the queue wakes it and waits.
   - A request in flight when the machine disappears is tried again, up to 3
     times.
