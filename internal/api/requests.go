@@ -62,9 +62,9 @@ func (s *Server) queueOff(w http.ResponseWriter) bool {
 	return false
 }
 
-// validate checks a request against the queue's rules; it returns an error
-// code for the client, or "".
-func (s *Server) validate(in *requestIn) string {
+// validate checks app's request against the queue's rules; it returns an
+// error code for the client, or "".
+func (s *Server) validate(in *requestIn, app string) string {
 	in.Model = queue.Normalize(in.Model)
 	if in.Priority == "" {
 		in.Priority = "bulk"
@@ -77,7 +77,7 @@ func (s *Server) validate(in *requestIn) string {
 	}
 	var body map[string]json.RawMessage
 	switch {
-	case !s.Queue.Models.Known(in.Model):
+	case !s.Queue.Models.Accepts(app, in.Model):
 		return "unknown_model"
 	case !queue.ValidEndpoint(in.Endpoint):
 		return "endpoint must be chat, generate, embed or openai_chat"
@@ -122,7 +122,7 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if code := s.validate(&in); code != "" {
+	if code := s.validate(&in, client(r).Name); code != "" {
 		writeErr(w, http.StatusBadRequest, code)
 		return
 	}
@@ -277,7 +277,7 @@ func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 	if in.Priority == "deadline" {
 		in.Priority = "bulk" // no way to pass a deadline here
 	}
-	if code := s.validate(&in); code != "" {
+	if code := s.validate(&in, client(r).Name); code != "" {
 		status := http.StatusBadRequest
 		if code == "unknown_model" {
 			status = http.StatusNotFound

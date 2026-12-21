@@ -100,7 +100,8 @@ func withQueue(t *testing.T, e *env) (*fakeOllama, *queue.Worker, *time.Time) {
 	}
 	fast, big := queue.ParseModels("qwen3.5:4b,qwen3.5:9b,nomic-embed-text", "qwen3.5:35b")
 	win, _ := queue.ParseWindow("23:00-06:00")
-	w := queue.NewWorker(e.st, keys, queue.Models{Fast: fast, Big: big, Window: win, Loc: denver}, f.URL, nil, nil,
+	w := queue.NewWorker(e.st, keys, queue.Models{Fast: fast, Big: big, Window: win, Loc: denver,
+		Trial: map[string]bool{"bench": true}}, f.URL, nil, nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	now := time.Now().In(denver)
 	now = time.Date(now.Year(), now.Month(), now.Day(), 14, 0, 0, 0, denver)
@@ -247,6 +248,51 @@ func TestBigModelWaitsForWindow(t *testing.T) {
 	w.Step(context.Background())
 	if u := f.unloads(); len(u) != 1 || u[0] != "qwen3.5:35b" {
 		t.Fatalf("unloads: %v", u)
+	}
+}
+
+// A trial app may queue a model on neither list; it runs as a big one.
+func TestTrialModel(t *testing.T) {
+	e := setup(t)
+	f, w, now := withQueue(t, e)
+	bench := e.client("bench", "app")
+	const m = "hf.co/org/New-Model-GGUF:Q4_K_M"
+	if code, out := e.do(e.app, "POST", "/api/requests", chat(m, "bulk", "hi")); code != 400 || out["error"] != "unknown_model" {
+		t.Fatalf("another app queued a trial model: %d %v", code, out)
+	}
+	if code, _ := e.do(bench, "POST", "/api/requests", chat("bad name; rm", "bulk", "hi")); code != 400 {
+		t.Fatalf("a malformed name: %d", code)
+	}
+	code, out := e.do(bench, "POST", "/api/requests", chat(m, "bulk", "hi"))
+	if code != 202 {
+		t.Fatalf("trial: %d %v", code, out)
+	}
+	id := int64(out["id"].(float64))
+	if w.Step(context.Background()) {
+		t.Fatal("a trial model ran at 2 pm")
+	}
+	if _, out := e.do(bench, "GET", reqPath(id), nil); out["held"] != "big_model_window" {
+		t.Fatalf("held: %v", out)
+	}
+	if q := e.summary(e.viewer).Queue; q.Models[0].Size != "big" {
+		t.Fatalf("summary: %+v", q.Models)
+	}
+	*now = now.Add(9*time.Hour + 30*time.Minute) // 23:30
+	if !w.Step(context.Background()) {
+		t.Fatal("a trial model should run at night")
+	}
+	if c := f.work(); len(c) != 1 || c[0].KeepAlive != "15m" {
+		t.Fatalf("trial call: %+v", c)
+	}
+	*now = now.Add(queue.BigLinger)
+	w.Step(context.Background())
+	w.Step(context.Background())
+	if u := f.unloads(); len(u) != 1 || u[0] != m {
+		t.Fatalf("unloads: %v", u)
+	}
+	// Known models still work for it as for anyone.
+	if code, _ := e.do(bench, "POST", "/api/requests", chat("qwen3.5:4b", "bulk", "hi")); code != 202 {
+		t.Fatalf("fast model: %d", code)
 	}
 }
 

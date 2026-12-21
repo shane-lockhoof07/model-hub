@@ -267,6 +267,10 @@ the machine swaps models as rarely as it can, and it controls loading,
   means `nomic-embed-text:latest`. Unknown models get 400 `unknown_model`.
 - **`endpoint`**: `chat` | `generate` | `embed` (Ollama's `/api/…`) or
   `openai_chat` (Ollama's `/v1/chat/completions`).
+  A client named in `MODELHUB_TRIAL_APPS` (model-bench) may also queue a
+  model on neither list, to try it out, e.g. `hf.co/org/Model-GGUF:Q4_K_M`.
+  It is treated as a big model: night window only, unloaded after use. If it
+  isn't downloaded, the request fails with the model server's 404.
 - **`body`**: the request exactly as Ollama takes it. model-hub overrides
   three fields:
   - `model` is set to the request's model (a different `body.model` is a 400);
