@@ -19,6 +19,7 @@ package queue
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -56,6 +57,18 @@ type Models struct {
 	Big    map[string]bool
 	Window Window
 	Loc    *time.Location
+	// Trial: apps (by client name) that may also queue models on neither
+	// list, to try them out. Such a model is treated as a big one.
+	Trial map[string]bool
+}
+
+// TrialName is what a trial model's name may look like, e.g.
+// hf.co/org/Model-GGUF:Q4_K_M.
+var TrialName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:-]{0,199}$`)
+
+// Accepts reports whether app may queue model.
+func (m Models) Accepts(app, model string) bool {
+	return m.Known(model) || (m.Trial[app] && TrialName.MatchString(model))
 }
 
 // Window is a daily time range in minutes after midnight; it may wrap
@@ -118,12 +131,15 @@ func ParseModels(fast, big string) (map[string]bool, map[string]bool) {
 }
 
 func (m Models) Known(model string) bool { return m.Fast[model] || m.Big[model] }
-func (m Models) IsBig(model string) bool { return m.Big[model] }
 
-// Allowed reports whether a model may run now.
+// IsBig: a big model, or a trial one (only fast models are known small).
+func (m Models) IsBig(model string) bool { return !m.Fast[model] }
+
+// Allowed reports whether a model may run now: fast ones at any time, the
+// others in the big-model window.
 func (m Models) Allowed(model string, now time.Time) bool {
-	if !m.Big[model] {
-		return m.Fast[model]
+	if m.Fast[model] {
+		return true
 	}
 	loc := m.Loc
 	if loc == nil {
