@@ -314,8 +314,8 @@ the call up to that many seconds (max 120) until the request finishes.
 - **`state`**: `queued` | `running` | `done` | `failed` | `canceled`.
 - **`position`** (queued only): how many requests arrived before it. This is
   only a guide, since the queue groups by model.
-- **`held`** (queued only): why it can't run yet, `big_model_window` or
-  `not_before`.
+- **`held`** (queued only): why it can't run yet, `big_model_window`,
+  `not_before` or `stand_in`.
 - **`result`**: the model server's reply.
   - It is returned when `done`, and when `failed` with a reply from the model
     server.
@@ -330,6 +330,31 @@ the call up to that many seconds (max 120) until the request finishes.
 
 `DELETE /api/requests/{id}` withdraws a queued request: 204, or 409
 `not_queued` once it has started. Its job leaves the log, since it never ran.
+
+### Have a smaller model stand in
+
+A person is about to ask a few things and wants quick answers, for example
+while cooking. `PUT /api/stand-in` (app token) loads a small model ahead of the
+first question:
+
+```json
+{ "model": "qwen3.5:4b", "minutes": 10 }
+```
+
+- It keeps that model in memory in the kept one's place, for so many minutes
+  (1–30) **from now**. Send it again while the person is there, e.g. every
+  minute. When it runs out, model-hub loads the kept model again, so an app that
+  crashes needs no cleaning up. `DELETE /api/stand-in` ends it at once.
+- It answers at once with `model`, `app` and `until`. The model loads as soon as
+  the queue is idle, and the machine is woken if it sleeps.
+- Only a fast model can stand in (400 `not_a_fast_model`), for one app at a time
+  (409 `taken`). It isn't kept over a restart of model-hub; the next renewal
+  brings it back.
+- **Meanwhile, other models' requests wait**, with `held` `stand_in`: `bulk`
+  until it ends, `deadline` until 30 minutes before the deadline, and
+  `interactive` for 2 minutes. Then they run, and the stand-in is loaded again.
+  Bulk calls to `/v1/chat/completions` wait too, so mind their timeout.
+- Its calls get the shared context size (16384), like the kept model's.
 
 **Thinking models** (qwen3.5, gemma4): they think before answering by default, and
 thinking counts against the token limit. For short answers turn it off:

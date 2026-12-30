@@ -69,8 +69,13 @@ type Worker struct {
 	keepNext    time.Time // no new attempt to load it before this
 	lastOther   string    // the last other model this queue ran
 	lastOtherAt time.Time
+	stood       string    // the last stand-in this queue loaded
+	stoodAt     time.Time // when it was last told to stay
+	pushedAt    time.Time // when another model's request last ran during one
+	standNext   time.Time // no new attempt to load it before this
 
 	mu      sync.Mutex
+	standIn StandIn
 	run     Run
 	current *Current
 	active  *active // the request being run, from just before it starts
@@ -235,7 +240,8 @@ func (w *Worker) Step(ctx context.Context) bool {
 		}
 	}
 
-	pick, ok := Pick(items, run, w.Models, now)
+	stand, standing := w.StandingIn()
+	pick, ok := Pick(stand.withoutWaiting(items, now), run, w.Models, now)
 	if !ok {
 		if w.lingers(run, now) {
 			return false // Run looks again within seconds
@@ -244,7 +250,11 @@ func (w *Worker) Step(ctx context.Context) bool {
 			w.unload(ctx, run.Model)
 		}
 		w.setRun(Run{})
-		w.keepLoaded(ctx)
+		if standing {
+			w.loadStandIn(ctx, stand)
+		} else {
+			w.keepLoaded(ctx)
+		}
 		return false
 	}
 	if !w.machineUp(ctx) {
@@ -371,6 +381,9 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 	case q.Model == w.Keep.Model:
 		w.Keep.keepBody(body)
 	default:
+		if stand, ok := w.StandingIn(); ok && q.Model == stand.Model && w.Keep.Context > 0 {
+			w.Keep.keepBody(body) // the size it was loaded with: another means a reload
+		}
 		keep := FastKeep
 		if w.Models.IsBig(q.Model) {
 			keep = BigKeep

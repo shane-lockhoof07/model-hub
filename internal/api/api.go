@@ -54,6 +54,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/requests", s.authLimit(MaxRequestBody, s.createRequest, "app"))
 	m.HandleFunc("GET /api/requests/{id}", s.auth(s.getRequest, "app"))
 	m.HandleFunc("DELETE /api/requests/{id}", s.auth(s.cancelRequest, "app"))
+	m.HandleFunc("PUT /api/stand-in", s.auth(s.setStandIn, "app"))
+	m.HandleFunc("DELETE /api/stand-in", s.auth(s.endStandIn, "app"))
 	m.HandleFunc("POST /v1/chat/completions", s.authLimit(MaxRequestBody, s.openAIChat, "app"))
 	m.HandleFunc("GET /v1/models", s.auth(s.openAIModels, "app"))
 	m.HandleFunc("POST /api/jobs", s.auth(s.createJob, "app"))

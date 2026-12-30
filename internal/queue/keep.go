@@ -61,6 +61,9 @@ func (k Keep) keepBody(body map[string]json.RawMessage) {
 
 // ran notes what a request did to the model server's memory.
 func (w *Worker) ran(model, endpoint string) {
+	if s, ok := w.StandingIn(); ok && model != s.Model {
+		w.pushedAt = w.now()
+	}
 	if model == w.Keep.Model {
 		// The OpenAI-style endpoint takes no keep_alive, so the model would
 		// go after Ollama's own default: ask again when the queue is idle.
@@ -87,7 +90,7 @@ func (w *Worker) keepLoaded(ctx context.Context) {
 		switch l.Model {
 		case w.Keep.Model:
 			loaded = true
-		case w.lastOther:
+		case w.lastOther, w.stood:
 		default:
 			return
 		}
@@ -98,10 +101,22 @@ func (w *Worker) keepLoaded(ctx context.Context) {
 	if !loaded && w.lastOther != "" && w.now().Sub(w.lastOtherAt) < KeepIdle {
 		return
 	}
+	if err := w.load(ctx, w.Keep, -1); err != nil {
+		w.keepNext = w.now().Add(keepRetry)
+		return
+	}
+	w.keepHeld = true
+}
+
+// load brings a model into memory without asking it anything.
+func (w *Worker) load(ctx context.Context, k Keep, keepAlive any) error {
 	cctx, cancel := context.WithTimeout(ctx, FastTimeout)
 	defer cancel()
-	b, _ := json.Marshal(map[string]any{"model": w.Keep.Model, "keep_alive": -1,
-		"options": map[string]any{"num_ctx": w.Keep.Context}})
+	call := map[string]any{"model": k.Model, "keep_alive": keepAlive}
+	if k.Context > 0 {
+		call["options"] = map[string]any{"num_ctx": k.Context}
+	}
+	b, _ := json.Marshal(call)
 	req, _ := http.NewRequestWithContext(cctx, http.MethodPost, w.OllamaURL+"/api/generate", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	start := w.now()
@@ -113,11 +128,10 @@ func (w *Worker) keepLoaded(ctx context.Context) {
 		}
 	}
 	if err != nil {
-		w.keepNext = w.now().Add(keepRetry)
-		w.Log.Warn("queue: loading the kept model", "model", w.Keep.Model, "err", err)
-		return
+		w.Log.Warn("queue: loading a model", "model", k.Model, "err", err)
+		return err
 	}
-	w.keepHeld = true
-	w.Log.Info("queue: kept model in memory", "model", w.Keep.Model, "took", w.now().Sub(start).Round(time.Millisecond))
+	w.Log.Info("queue: kept model in memory", "model", k.Model, "took", w.now().Sub(start).Round(time.Millisecond))
 	w.Probe.Check(ctx)
+	return nil
 }

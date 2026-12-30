@@ -47,7 +47,7 @@ type RequestOut struct {
 	StartedAt  *time.Time      `json:"started_at"`
 	FinishedAt *time.Time      `json:"finished_at"`
 	Position   *int            `json:"position,omitempty"`
-	Held       string          `json:"held,omitempty"` // queued and not allowed to run yet: big_model_window | not_before
+	Held       string          `json:"held,omitempty"` // queued and not allowed to run yet: big_model_window | not_before | stand_in
 	Error      string          `json:"error,omitempty"`
 	StatusCode *int            `json:"status_code,omitempty"`
 	Result     json.RawMessage `json:"result,omitempty"`
@@ -198,6 +198,45 @@ func (s *Server) cancelRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// PUT /api/stand-in: keep a fast model in memory in the usual one's place, for
+// some minutes from now. The app renews it while a person needs it.
+func (s *Server) setStandIn(w http.ResponseWriter, r *http.Request) {
+	if s.queueOff(w) {
+		return
+	}
+	var in struct {
+		Model   string `json:"model"`
+		Minutes int    `json:"minutes"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Minutes < 1 || in.Minutes > int(queue.StandInMax.Minutes()) {
+		writeErr(w, http.StatusBadRequest, "minutes must be 1 to 30")
+		return
+	}
+	st, err := s.Queue.SetStandIn(client(r).Name, in.Model, time.Duration(in.Minutes)*time.Minute)
+	switch {
+	case errors.Is(err, queue.ErrNotFast):
+		writeErr(w, http.StatusBadRequest, "not_a_fast_model")
+	case errors.Is(err, queue.ErrStandIn):
+		writeErr(w, http.StatusConflict, "taken")
+	default:
+		s.Queue.Kick()
+		writeJSON(w, http.StatusOK, st)
+	}
+}
+
+// DELETE /api/stand-in: the usual model may come back now.
+func (s *Server) endStandIn(w http.ResponseWriter, r *http.Request) {
+	if s.queueOff(w) {
+		return
+	}
+	s.Queue.EndStandIn(client(r).Name)
+	s.Queue.Kick()
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) requestOut(ctx context.Context, q store.Request, withResult bool) RequestOut {
 	out := RequestOut{ID: q.ID, JobID: q.JobID, State: q.State, Model: q.Model, Endpoint: q.Endpoint,
 		Priority: q.Priority, CreatedAt: q.CreatedAt, StartedAt: q.StartedAt, FinishedAt: q.FinishedAt,
@@ -212,6 +251,10 @@ func (s *Server) requestOut(ctx context.Context, q store.Request, withResult boo
 			out.Held = "not_before"
 		case !s.Queue.Models.Allowed(q.Model, now):
 			out.Held = "big_model_window"
+		default:
+			if st, ok := s.Queue.StandingIn(); ok && st.Waits(queue.Item{Model: q.Model, Priority: q.Priority, Deadline: q.Deadline, CreatedAt: q.CreatedAt}, now) {
+				out.Held = "stand_in"
+			}
 		}
 	}
 	if withResult && (q.State == "done" || q.State == "failed") {

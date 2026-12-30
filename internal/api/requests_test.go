@@ -549,3 +549,47 @@ func TestOpenAIReasoningHeader(t *testing.T) {
 		t.Errorf("unknown effort: %d", code)
 	}
 }
+
+func TestStandIn(t *testing.T) {
+	e := setup(t)
+	f, w, now := withQueue(t, e)
+	for name, c := range map[string]struct {
+		body map[string]any
+		code int
+	}{
+		"a big model": {map[string]any{"model": "qwen3.5:35b", "minutes": 10}, 400},
+		"no minutes":  {map[string]any{"model": "qwen3.5:4b"}, 400},
+		"too long":    {map[string]any{"model": "qwen3.5:4b", "minutes": 31}, 400},
+		"good":        {map[string]any{"model": "qwen3.5:4b", "minutes": 10}, 200},
+	} {
+		if code, out := e.do(e.app, "PUT", "/api/stand-in", c.body); code != c.code {
+			t.Errorf("%s: %d %v", name, code, out)
+		}
+	}
+	if code, _ := e.do(e.viewer, "PUT", "/api/stand-in", map[string]any{"model": "qwen3.5:4b", "minutes": 10}); code != 403 {
+		t.Error("a screen may not:", code)
+	}
+	bulk := e.enqueue(chat("qwen3.5:9b", "bulk", "later"))
+	own := e.enqueue(chat("qwen3.5:4b", "interactive", "now"))
+	if _, out := e.do(e.app, "GET", reqPath(bulk), nil); out["held"] != "stand_in" {
+		t.Errorf("%v", out)
+	}
+	ctx := context.Background()
+	for w.Step(ctx) {
+	}
+	if c := f.work(); len(c) != 1 || c[0].Prompt != "now" {
+		t.Fatalf("%v", c)
+	}
+	if _, out := e.do(e.app, "GET", reqPath(own), nil); out["state"] != "done" {
+		t.Errorf("%v", out)
+	}
+	*now = now.Add(10 * time.Minute)
+	for w.Step(ctx) {
+	}
+	if c := f.work(); len(c) != 2 || c[1].Prompt != "later" {
+		t.Fatalf("%v", c)
+	}
+	if code, _ := e.do(e.app, "DELETE", "/api/stand-in", nil); code != 204 {
+		t.Error(code)
+	}
+}
