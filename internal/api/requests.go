@@ -502,7 +502,7 @@ func (s *Server) queueSummary(ctx context.Context, now time.Time) (*QueueSummary
 		return nil, nil
 	}
 	now = s.Queue.Clock() // the queue's own time decides what is held
-	queued, err := s.Store.Queued(ctx)
+	queued, err := s.Store.QueuedByModel(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -512,25 +512,19 @@ func (s *Server) queueSummary(ctx context.Context, now time.Time) (*QueueSummary
 		loc = time.Local
 	}
 	win := m.Window.String()
-	out := &QueueSummary{Waiting: len(queued), Models: []QueueModel{},
+	out := &QueueSummary{Models: []QueueModel{},
 		BigWindow: QueueBigWindow{From: win[:5], To: win[6:], Open: m.Window.Open(now.In(loc))}}
-	idx := map[string]int{}
 	for _, q := range queued {
-		i, ok := idx[q.Model]
-		if !ok {
-			size := "fast"
-			if m.IsBig(q.Model) {
-				size = "big"
-			}
-			at := q.CreatedAt
-			out.Models = append(out.Models, QueueModel{Model: q.Model, Size: size, OldestAt: &at})
-			i = len(out.Models) - 1
-			idx[q.Model] = i
-			if !m.Allowed(q.Model, now) {
-				out.Models[i].Held = "big_model_window"
-			}
+		size := "fast"
+		if m.IsBig(q.Model) {
+			size = "big"
 		}
-		out.Models[i].Waiting++
+		held := ""
+		if !m.Allowed(q.Model, now) {
+			held = "big_model_window"
+		}
+		out.Waiting += q.Waiting
+		out.Models = append(out.Models, QueueModel{Model: q.Model, Size: size, Waiting: q.Waiting, OldestAt: &q.OldestAt, Held: held})
 	}
 	run, cur := s.Queue.Status()
 	out.Current = cur

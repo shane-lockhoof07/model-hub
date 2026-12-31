@@ -126,6 +126,33 @@ func (s *Store) Queued(ctx context.Context) ([]Request, error) {
 	return out, rows.Err()
 }
 
+// QueuedModel is how much is queued for one model.
+type QueuedModel struct {
+	Model    string
+	Waiting  int
+	OldestAt time.Time
+}
+
+// QueuedByModel counts the queued requests per model, the model with the
+// oldest one first.
+func (s *Store) QueuedByModel(ctx context.Context) ([]QueuedModel, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT model, count(*), min(created_at) FROM requests
+		WHERE state = 'queued' GROUP BY model ORDER BY min(created_at), min(id)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QueuedModel
+	for rows.Next() {
+		var m QueuedModel
+		if err := rows.Scan(&m.Model, &m.Waiting, &m.OldestAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // StartRequest moves a queued request to running and returns its sealed
 // body. ErrNotQueued if it was cancelled meanwhile.
 func (s *Store) StartRequest(ctx context.Context, id int64) (string, error) {

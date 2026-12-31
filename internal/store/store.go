@@ -496,36 +496,39 @@ type AppCount struct {
 	Failed int    `json:"failed"`
 }
 
-// WindowCounts: jobs created in the window by outcome, plus what is queued
-// or running right now.
+// WindowCounts: jobs created in the window by outcome, in all and per app,
+// plus what is queued or running right now.
 func (s *Store) WindowCounts(ctx context.Context, window time.Duration) (Counts, []AppCount, error) {
 	var c Counts
-	err := s.db.QueryRowContext(ctx, `SELECT
-		count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second'),
-		count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'done'),
-		count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'failed'),
-		count(*) FILTER (WHERE state = 'running'),
-		count(*) FILTER (WHERE state = 'queued')
-		FROM jobs WHERE created_at > now() - $1 * interval '1 second' OR state IN ('queued', 'running')`,
-		window.Seconds()).Scan(&c.Ran, &c.Done, &c.Failed, &c.Running, &c.Queued)
-	if err != nil {
-		return c, nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT a.name, count(*), count(*) FILTER (WHERE j.state = 'failed')
-		FROM jobs j JOIN apps a ON a.id = j.app_id
-		WHERE j.created_at > now() - $1 * interval '1 second'
-		GROUP BY a.name ORDER BY a.name`, window.Seconds())
+	by := []AppCount{}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.name, x.ran, x.done, x.failed, x.running, x.queued
+		FROM (SELECT app_id,
+				count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second') AS ran,
+				count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'done') AS done,
+				count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'failed') AS failed,
+				count(*) FILTER (WHERE state = 'running') AS running,
+				count(*) FILTER (WHERE state = 'queued') AS queued
+			FROM jobs WHERE created_at > now() - $1 * interval '1 second' OR state IN ('queued', 'running')
+			GROUP BY app_id) x
+		JOIN apps a ON a.id = x.app_id ORDER BY a.name`, window.Seconds())
 	if err != nil {
 		return c, nil, err
 	}
 	defer rows.Close()
-	by := []AppCount{}
 	for rows.Next() {
 		var a AppCount
-		if err := rows.Scan(&a.App, &a.Ran, &a.Failed); err != nil {
+		var done, running, queued int
+		if err := rows.Scan(&a.App, &a.Ran, &done, &a.Failed, &running, &queued); err != nil {
 			return c, nil, err
 		}
-		by = append(by, a)
+		c.Ran += a.Ran
+		c.Done += done
+		c.Failed += a.Failed
+		c.Running += running
+		c.Queued += queued
+		if a.Ran > 0 { // an app with only older work still open isn't listed
+			by = append(by, a)
+		}
 	}
 	return c, by, rows.Err()
 }
