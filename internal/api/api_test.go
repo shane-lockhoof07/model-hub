@@ -20,7 +20,7 @@ import (
 )
 
 type env struct {
-	t      *testing.T
+	t      testing.TB
 	st     *store.Store
 	srv    *Server
 	app    string // capture's token
@@ -28,7 +28,7 @@ type env struct {
 	demo   string
 }
 
-func setup(t *testing.T) *env {
+func setup(t testing.TB) *env {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {

@@ -103,10 +103,10 @@ func (s *Server) validate(in *requestIn, app string) string {
 	return ""
 }
 
-func (s *Server) enqueue(ctx context.Context, appID int64, in requestIn) (store.Request, error) {
+func (s *Server) enqueue(ctx context.Context, appID int64, in requestIn, seal store.Seal) (store.Request, error) {
 	q, err := s.Store.CreateRequest(ctx, appID, store.NewRequest{Model: in.Model, Endpoint: in.Endpoint,
 		Priority: in.Priority, NotBefore: in.NotBefore, Deadline: in.Deadline, Kind: in.Kind, Ref: in.Ref},
-		string(in.Body), queue.SealWith(s.Queue.Keys))
+		in.Body, seal)
 	if err == nil {
 		s.Queue.Kick()
 	}
@@ -126,7 +126,7 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, code)
 		return
 	}
-	q, err := s.enqueue(r.Context(), client(r).ID, in)
+	q, err := s.enqueue(r.Context(), client(r).ID, in, queue.SealWith(s.Queue.Keys))
 	if errors.Is(err, store.ErrInvalid) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -150,21 +150,26 @@ func (s *Server) getRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Listen before reading the state: a request that finished in between would
+	// otherwise hold this call for the whole wait.
+	wait, _ := strconv.Atoi(r.URL.Query().Get("wait"))
+	var ch <-chan struct{}
+	if wait > 0 {
+		ch = s.Queue.Done(id)
+		defer s.Queue.Forget(id, ch)
+	}
 	q, err := s.Store.RequestByID(r.Context(), id)
 	if err != nil || q.AppID != client(r).ID {
 		writeErr(w, http.StatusNotFound, "not_found")
 		return
 	}
-	if wait, _ := strconv.Atoi(r.URL.Query().Get("wait")); wait > 0 && (q.State == "queued" || q.State == "running") {
+	if wait > 0 && (q.State == "queued" || q.State == "running") {
 		wait = min(wait, 120)
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Duration(wait+10) * time.Second))
-		ch := s.Queue.Done(id)
 		select {
 		case <-ch:
 		case <-time.After(time.Duration(wait) * time.Second):
-			s.Queue.Forget(id, ch)
 		case <-r.Context().Done():
-			s.Queue.Forget(id, ch)
 			return
 		}
 		if q, err = s.Store.RequestByID(r.Context(), id); err != nil {
@@ -268,10 +273,10 @@ func (s *Server) requestOut(ctx context.Context, q store.Request, withResult boo
 			if plain, err := queue.OpenResult(s.Queue.Keys, q.ID, sealed); err != nil {
 				s.Log.Error("open result", "id", q.ID, "err", err)
 				out.ResultGone = true
-			} else if json.Valid([]byte(plain)) {
+			} else if json.Valid(plain) {
 				out.Result = json.RawMessage(plain)
 			} else {
-				b, _ := json.Marshal(plain)
+				b, _ := json.Marshal(string(plain))
 				out.Result = b
 			}
 		}
@@ -329,29 +334,35 @@ func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 		openAIErr(w, status, code)
 		return
 	}
-	q, err := s.enqueue(r.Context(), client(r).ID, in)
+	// Start listening as soon as the request has an id, before the queue can
+	// see it: it may finish at once.
+	var id int64
+	var ch <-chan struct{}
+	seal := queue.SealWith(s.Queue.Keys)
+	q, err := s.enqueue(r.Context(), client(r).ID, in, func(rid int64, field string, plain []byte) (string, error) {
+		id, ch = rid, s.Queue.Done(rid)
+		return seal(rid, field, plain)
+	})
 	if err != nil {
+		if ch != nil {
+			s.Queue.Forget(id, ch)
+		}
 		s.Log.Error("queue openai request", "err", err)
 		openAIErr(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(MaxSyncWait + time.Minute))
-	ch := s.Queue.Done(q.ID)
-	if q2, err := s.Store.RequestByID(r.Context(), q.ID); err == nil && q2.State != "queued" && q2.State != "running" {
-		s.Queue.Forget(q.ID, ch) // finished before we started waiting
-	} else {
-		select {
-		case <-ch:
-		case <-time.After(MaxSyncWait):
-			s.Queue.Forget(q.ID, ch)
-			s.withdraw(client(r).ID, q.ID)
-			openAIErr(w, http.StatusGatewayTimeout, "not finished after 60 minutes; withdrawn")
-			return
-		case <-r.Context().Done():
-			s.Queue.Forget(q.ID, ch)
-			s.withdraw(client(r).ID, q.ID)
-			return
-		}
+	select {
+	case <-ch:
+	case <-time.After(MaxSyncWait):
+		s.Queue.Forget(q.ID, ch)
+		s.withdraw(client(r).ID, q.ID)
+		openAIErr(w, http.StatusGatewayTimeout, "not finished after 60 minutes; withdrawn")
+		return
+	case <-r.Context().Done():
+		s.Queue.Forget(q.ID, ch)
+		s.withdraw(client(r).ID, q.ID)
+		return
 	}
 	q, err = s.Store.RequestByID(r.Context(), q.ID)
 	if err != nil {
@@ -502,7 +513,7 @@ func (s *Server) queueSummary(ctx context.Context, now time.Time) (*QueueSummary
 		return nil, nil
 	}
 	now = s.Queue.Clock() // the queue's own time decides what is held
-	queued, err := s.Store.Queued(ctx)
+	queued, err := s.Store.QueuedByModel(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -512,25 +523,19 @@ func (s *Server) queueSummary(ctx context.Context, now time.Time) (*QueueSummary
 		loc = time.Local
 	}
 	win := m.Window.String()
-	out := &QueueSummary{Waiting: len(queued), Models: []QueueModel{},
+	out := &QueueSummary{Models: []QueueModel{},
 		BigWindow: QueueBigWindow{From: win[:5], To: win[6:], Open: m.Window.Open(now.In(loc))}}
-	idx := map[string]int{}
 	for _, q := range queued {
-		i, ok := idx[q.Model]
-		if !ok {
-			size := "fast"
-			if m.IsBig(q.Model) {
-				size = "big"
-			}
-			at := q.CreatedAt
-			out.Models = append(out.Models, QueueModel{Model: q.Model, Size: size, OldestAt: &at})
-			i = len(out.Models) - 1
-			idx[q.Model] = i
-			if !m.Allowed(q.Model, now) {
-				out.Models[i].Held = "big_model_window"
-			}
+		size := "fast"
+		if m.IsBig(q.Model) {
+			size = "big"
 		}
-		out.Models[i].Waiting++
+		held := ""
+		if !m.Allowed(q.Model, now) {
+			held = "big_model_window"
+		}
+		out.Waiting += q.Waiting
+		out.Models = append(out.Models, QueueModel{Model: q.Model, Size: size, Waiting: q.Waiting, OldestAt: &q.OldestAt, Held: held})
 	}
 	run, cur := s.Queue.Status()
 	out.Current = cur

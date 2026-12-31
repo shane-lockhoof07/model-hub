@@ -111,7 +111,7 @@ func (s *Server) authLimit(limit int64, next http.HandlerFunc, roles ...string) 
 			writeErr(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		if err := s.Store.Touch(r.Context(), app.ID); err != nil {
+		if err := s.Store.Touch(r.Context(), app); err != nil {
 			s.Log.Warn("touch", "client", app.Name, "err", err)
 		}
 		if limit > MaxBody {

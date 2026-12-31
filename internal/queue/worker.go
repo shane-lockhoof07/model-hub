@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -212,7 +213,6 @@ func (w *Worker) Step(ctx context.Context) bool {
 		return false
 	}
 	items := make([]Item, 0, len(queued))
-	byID := map[int64]store.Request{}
 	for _, q := range queued {
 		switch {
 		case q.Deadline != nil && now.After(*q.Deadline):
@@ -224,7 +224,6 @@ func (w *Worker) Step(ctx context.Context) bool {
 		}
 		items = append(items, Item{ID: q.ID, Model: q.Model, Priority: q.Priority, NotBefore: q.NotBefore,
 			Deadline: q.Deadline, CreatedAt: q.CreatedAt})
-		byID[q.ID] = q
 	}
 
 	w.mu.Lock()
@@ -271,7 +270,7 @@ func (w *Worker) Step(ctx context.Context) bool {
 	}
 	run.Count++
 	w.setRun(run)
-	w.exec(ctx, byID[pick.ID])
+	w.exec(ctx, queued[slices.IndexFunc(queued, func(q store.Request) bool { return q.ID == pick.ID })])
 	return true
 }
 
@@ -319,13 +318,13 @@ func sealCtx(id int64, field string) string { return fmt.Sprintf("request:%d:%s"
 
 // Seal is the store's seal function for this keyring.
 func SealWith(keys *crypto.Keyring) store.Seal {
-	return func(id int64, field, plaintext string) (string, error) {
+	return func(id int64, field string, plaintext []byte) (string, error) {
 		return keys.Seal(sealCtx(id, field), plaintext)
 	}
 }
 
 // OpenResult decrypts a fetched result.
-func OpenResult(keys *crypto.Keyring, id int64, sealed string) (string, error) {
+func OpenResult(keys *crypto.Keyring, id int64, sealed string) ([]byte, error) {
 	return keys.Open(sealCtx(id, "result"), sealed)
 }
 
@@ -369,7 +368,7 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 		return
 	}
 	var body map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(plain), &body); err != nil {
+	if err := json.Unmarshal(plain, &body); err != nil {
 		w.finish(ctx, q.ID, false, 0, nil, "the queued request is not a JSON object")
 		return
 	}
@@ -431,7 +430,7 @@ func (w *Worker) exec(ctx context.Context, q store.Request) {
 		w.finish(ctx, q.ID, false, resp.StatusCode, nil, "the reply is over 32 MiB")
 		return
 	}
-	res, err := w.Keys.Seal(sealCtx(q.ID, "result"), string(data))
+	res, err := w.Keys.Seal(sealCtx(q.ID, "result"), data)
 	if err != nil {
 		w.finish(ctx, q.ID, false, resp.StatusCode, nil, "sealing the reply failed")
 		return

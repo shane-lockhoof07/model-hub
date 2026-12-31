@@ -42,12 +42,23 @@ type Store struct{ db *sql.DB }
 
 // Open connects and applies any pending migrations.
 func Open(ctx context.Context, url string) (*Store, error) {
-	db, err := sql.Open("postgres", url)
+	cfg, err := pq.NewConfig(url)
 	if err != nil {
 		return nil, err
 	}
+	// Send a query and its arguments together. Otherwise pq prepares every
+	// query first, a round trip more for each.
+	cfg.BinaryParameters = true
+	conn, err := pq.NewConnectorConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(conn)
 	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(2)
+	// Keep what a burst opened for a while: a new connection costs the
+	// database a process and both sides a password hash.
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -136,10 +147,14 @@ func (s *Store) RevokeApp(ctx context.Context, name string) error {
 		`UPDATE apps SET revoked_at = now() WHERE name = $1 AND revoked_at IS NULL`, name))
 }
 
-// Touch records that a client was seen, at most once a minute per client.
-func (s *Store) Touch(ctx context.Context, id int64) error {
+// Touch records that a client was seen, at most once a minute per client. a is
+// the client as just read, so that most calls need no statement at all.
+func (s *Store) Touch(ctx context.Context, a App) error {
+	if a.LastSeenAt != nil && time.Since(*a.LastSeenAt).Abs() < time.Minute {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE apps SET last_seen_at = now()
-		WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')`, id)
+		WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')`, a.ID)
 	return err
 }
 
@@ -496,36 +511,39 @@ type AppCount struct {
 	Failed int    `json:"failed"`
 }
 
-// WindowCounts: jobs created in the window by outcome, plus what is queued
-// or running right now.
+// WindowCounts: jobs created in the window by outcome, in all and per app,
+// plus what is queued or running right now.
 func (s *Store) WindowCounts(ctx context.Context, window time.Duration) (Counts, []AppCount, error) {
 	var c Counts
-	err := s.db.QueryRowContext(ctx, `SELECT
-		count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second'),
-		count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'done'),
-		count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'failed'),
-		count(*) FILTER (WHERE state = 'running'),
-		count(*) FILTER (WHERE state = 'queued')
-		FROM jobs WHERE created_at > now() - $1 * interval '1 second' OR state IN ('queued', 'running')`,
-		window.Seconds()).Scan(&c.Ran, &c.Done, &c.Failed, &c.Running, &c.Queued)
-	if err != nil {
-		return c, nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT a.name, count(*), count(*) FILTER (WHERE j.state = 'failed')
-		FROM jobs j JOIN apps a ON a.id = j.app_id
-		WHERE j.created_at > now() - $1 * interval '1 second'
-		GROUP BY a.name ORDER BY a.name`, window.Seconds())
+	by := []AppCount{}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.name, x.ran, x.done, x.failed, x.running, x.queued
+		FROM (SELECT app_id,
+				count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second') AS ran,
+				count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'done') AS done,
+				count(*) FILTER (WHERE created_at > now() - $1 * interval '1 second' AND state = 'failed') AS failed,
+				count(*) FILTER (WHERE state = 'running') AS running,
+				count(*) FILTER (WHERE state = 'queued') AS queued
+			FROM jobs WHERE created_at > now() - $1 * interval '1 second' OR state IN ('queued', 'running')
+			GROUP BY app_id) x
+		JOIN apps a ON a.id = x.app_id ORDER BY a.name`, window.Seconds())
 	if err != nil {
 		return c, nil, err
 	}
 	defer rows.Close()
-	by := []AppCount{}
 	for rows.Next() {
 		var a AppCount
-		if err := rows.Scan(&a.App, &a.Ran, &a.Failed); err != nil {
+		var done, running, queued int
+		if err := rows.Scan(&a.App, &a.Ran, &done, &a.Failed, &running, &queued); err != nil {
 			return c, nil, err
 		}
-		by = append(by, a)
+		c.Ran += a.Ran
+		c.Done += done
+		c.Failed += a.Failed
+		c.Running += running
+		c.Queued += queued
+		if a.Ran > 0 { // an app with only older work still open isn't listed
+			by = append(by, a)
+		}
 	}
 	return c, by, rows.Err()
 }
