@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"model-hub/internal/store"
 )
@@ -34,5 +36,27 @@ func TestSummaryCountsOlderOpenJobs(t *testing.T) {
 	s := e.summary(e.viewer)
 	if s.Counts != (store.Counts{Ran: 1, Running: 1, Queued: 1}) || len(s.ByApp) != 1 || s.ByApp[0].App != "capture" {
 		t.Fatalf("%+v %+v", s.Counts, s.ByApp)
+	}
+}
+
+// A request that finishes just as its app starts to wait answers at once, not
+// after the whole wait.
+func TestWaitDoesNotMissTheEnd(t *testing.T) {
+	e := setup(t)
+	_, w, _ := withQueue(t, e)
+	ctx, stop := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { w.Run(ctx); close(stopped) }()
+	defer func() { stop(); <-stopped }()
+	for i := range 300 {
+		_, q := e.do(e.app, "POST", "/api/requests", map[string]any{"model": "qwen3.5:4b", "endpoint": "chat", "body": map[string]any{}})
+		start := time.Now()
+		code, q := e.do(e.app, "GET", fmt.Sprintf("/api/requests/%v?wait=20", q["id"]), nil)
+		if code != 200 || q["state"] != "done" {
+			t.Fatalf("%d: %d %v", i, code, q)
+		}
+		if d := time.Since(start); d > 15*time.Second {
+			t.Fatalf("%d: waited %s for a finished request", i, d)
+		}
 	}
 }

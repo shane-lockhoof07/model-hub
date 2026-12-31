@@ -150,21 +150,26 @@ func (s *Server) getRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Listen before reading the state: a request that finished in between would
+	// otherwise hold this call for the whole wait.
+	wait, _ := strconv.Atoi(r.URL.Query().Get("wait"))
+	var ch <-chan struct{}
+	if wait > 0 {
+		ch = s.Queue.Done(id)
+		defer s.Queue.Forget(id, ch)
+	}
 	q, err := s.Store.RequestByID(r.Context(), id)
 	if err != nil || q.AppID != client(r).ID {
 		writeErr(w, http.StatusNotFound, "not_found")
 		return
 	}
-	if wait, _ := strconv.Atoi(r.URL.Query().Get("wait")); wait > 0 && (q.State == "queued" || q.State == "running") {
+	if wait > 0 && (q.State == "queued" || q.State == "running") {
 		wait = min(wait, 120)
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Duration(wait+10) * time.Second))
-		ch := s.Queue.Done(id)
 		select {
 		case <-ch:
 		case <-time.After(time.Duration(wait) * time.Second):
-			s.Queue.Forget(id, ch)
 		case <-r.Context().Done():
-			s.Queue.Forget(id, ch)
 			return
 		}
 		if q, err = s.Store.RequestByID(r.Context(), id); err != nil {
