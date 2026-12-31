@@ -70,6 +70,9 @@ spec:
             - secretRef: { name: modelhub-updater, optional: true }
           env:
             - { name: TZ, value: UTC }
+            # Below the memory limit, so that Go collects garbage sooner instead
+            # of being killed when several large replies are in memory at once.
+            - { name: GOMEMLIMIT, value: 320MiB }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
