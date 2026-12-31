@@ -61,10 +61,10 @@ type NewRequest struct {
 
 // Seal encrypts a body or result for one request; it is given the request
 // id so the ciphertext is bound to its row.
-type Seal func(id int64, field, plaintext string) (string, error)
+type Seal func(id int64, field string, plaintext []byte) (string, error)
 
 // CreateRequest queues a request and its job-log job, in one transaction.
-func (s *Store) CreateRequest(ctx context.Context, appID int64, n NewRequest, body string, seal Seal) (Request, error) {
+func (s *Store) CreateRequest(ctx context.Context, appID int64, n NewRequest, body []byte, seal Seal) (Request, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Request{}, err

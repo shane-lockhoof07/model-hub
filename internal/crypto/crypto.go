@@ -78,7 +78,10 @@ func gcm(key []byte) (cipher.AEAD, error) {
 
 // Seal encrypts plaintext for the record named by context, e.g.
 // "ai_provider:3:api_key". Output: "v<version>.<base64(nonce|ciphertext)>".
-func (k *Keyring) Seal(context, plaintext string) (string, error) {
+//
+// Bodies and results can be tens of megabytes, so this makes one copy to
+// encrypt in place and the string it returns, and nothing else.
+func (k *Keyring) Seal(context string, plaintext []byte) (string, error) {
 	if !k.Configured() {
 		return "", ErrNoKey
 	}
@@ -86,44 +89,55 @@ func (k *Keyring) Seal(context, plaintext string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	nonce := make([]byte, a.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
+	n := a.NonceSize()
+	buf := make([]byte, n+len(plaintext), n+len(plaintext)+a.Overhead())
+	if _, err := rand.Read(buf[:n]); err != nil {
 		return "", err
 	}
-	sealed := a.Seal(nonce, nonce, []byte(plaintext), []byte(context))
-	return fmt.Sprintf("v%d.%s", k.current, base64.StdEncoding.EncodeToString(sealed)), nil
+	copy(buf[n:], plaintext)
+	sealed := a.Seal(buf[:n], buf[:n], buf[n:], []byte(context))
+
+	prefix := "v" + strconv.Itoa(k.current) + "."
+	var out strings.Builder
+	out.Grow(len(prefix) + base64.StdEncoding.EncodedLen(len(sealed)))
+	out.WriteString(prefix)
+	enc := base64.NewEncoder(base64.StdEncoding, &out)
+	enc.Write(sealed) // a strings.Builder never fails
+	enc.Close()
+	return out.String(), nil
 }
 
 // Open decrypts a value sealed for the same context.
-func (k *Keyring) Open(context, sealed string) (string, error) {
+func (k *Keyring) Open(context, sealed string) ([]byte, error) {
 	if !k.Configured() {
-		return "", ErrNoKey
+		return nil, ErrNoKey
 	}
 	ver, body, ok := strings.Cut(sealed, ".")
 	if !ok || !strings.HasPrefix(ver, "v") {
-		return "", ErrBadCipher
+		return nil, ErrBadCipher
 	}
 	v, err := strconv.Atoi(ver[1:])
 	key, known := k.keys[v]
 	if err != nil || !known {
-		return "", fmt.Errorf("sealed with master key %d, which is not configured", v)
+		return nil, fmt.Errorf("sealed with master key %d, which is not configured", v)
 	}
 	raw, err := base64.StdEncoding.DecodeString(body)
 	if err != nil {
-		return "", ErrBadCipher
+		return nil, ErrBadCipher
 	}
 	a, err := gcm(key)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(raw) < a.NonceSize() {
-		return "", ErrBadCipher
+		return nil, ErrBadCipher
 	}
-	pt, err := a.Open(nil, raw[:a.NonceSize()], raw[a.NonceSize():], []byte(context))
+	nonce, ct := raw[:a.NonceSize()], raw[a.NonceSize():]
+	pt, err := a.Open(ct[:0], nonce, ct, []byte(context)) // in place
 	if err != nil {
-		return "", ErrBadCipher
+		return nil, ErrBadCipher
 	}
-	return string(pt), nil
+	return pt, nil
 }
 
 // Version reports which key sealed a value (0 if unreadable).

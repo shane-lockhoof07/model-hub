@@ -106,7 +106,7 @@ func (s *Server) validate(in *requestIn, app string) string {
 func (s *Server) enqueue(ctx context.Context, appID int64, in requestIn) (store.Request, error) {
 	q, err := s.Store.CreateRequest(ctx, appID, store.NewRequest{Model: in.Model, Endpoint: in.Endpoint,
 		Priority: in.Priority, NotBefore: in.NotBefore, Deadline: in.Deadline, Kind: in.Kind, Ref: in.Ref},
-		string(in.Body), queue.SealWith(s.Queue.Keys))
+		in.Body, queue.SealWith(s.Queue.Keys))
 	if err == nil {
 		s.Queue.Kick()
 	}
@@ -268,10 +268,10 @@ func (s *Server) requestOut(ctx context.Context, q store.Request, withResult boo
 			if plain, err := queue.OpenResult(s.Queue.Keys, q.ID, sealed); err != nil {
 				s.Log.Error("open result", "id", q.ID, "err", err)
 				out.ResultGone = true
-			} else if json.Valid([]byte(plain)) {
+			} else if json.Valid(plain) {
 				out.Result = json.RawMessage(plain)
 			} else {
-				b, _ := json.Marshal(plain)
+				b, _ := json.Marshal(string(plain))
 				out.Result = b
 			}
 		}
