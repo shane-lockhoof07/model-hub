@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -212,7 +213,6 @@ func (w *Worker) Step(ctx context.Context) bool {
 		return false
 	}
 	items := make([]Item, 0, len(queued))
-	byID := map[int64]store.Request{}
 	for _, q := range queued {
 		switch {
 		case q.Deadline != nil && now.After(*q.Deadline):
@@ -224,7 +224,6 @@ func (w *Worker) Step(ctx context.Context) bool {
 		}
 		items = append(items, Item{ID: q.ID, Model: q.Model, Priority: q.Priority, NotBefore: q.NotBefore,
 			Deadline: q.Deadline, CreatedAt: q.CreatedAt})
-		byID[q.ID] = q
 	}
 
 	w.mu.Lock()
@@ -271,7 +270,7 @@ func (w *Worker) Step(ctx context.Context) bool {
 	}
 	run.Count++
 	w.setRun(run)
-	w.exec(ctx, byID[pick.ID])
+	w.exec(ctx, queued[slices.IndexFunc(queued, func(q store.Request) bool { return q.ID == pick.ID })])
 	return true
 }
 

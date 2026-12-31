@@ -26,7 +26,7 @@ type fakeOllama struct {
 	fail  atomic.Int32 // HTTP status to answer with, 0 = OK
 }
 
-func newFakeOllama(t *testing.T) *fakeOllama {
+func newFakeOllama(t testing.TB) *fakeOllama {
 	f := &fakeOllama{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var b map[string]any
@@ -92,7 +92,7 @@ var denver, _ = time.LoadLocation("America/Denver")
 
 // withQueue gives the env a queue worker on a fake model server, with a
 // clock the test controls (2 pm Denver unless moved).
-func withQueue(t *testing.T, e *env) (*fakeOllama, *queue.Worker, *time.Time) {
+func withQueue(t testing.TB, e *env) (*fakeOllama, *queue.Worker, *time.Time) {
 	f := newFakeOllama(t)
 	keys, err := crypto.Parse("1:" + crypto.NewKey())
 	if err != nil {

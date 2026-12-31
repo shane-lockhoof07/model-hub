@@ -42,12 +42,23 @@ type Store struct{ db *sql.DB }
 
 // Open connects and applies any pending migrations.
 func Open(ctx context.Context, url string) (*Store, error) {
-	db, err := sql.Open("postgres", url)
+	cfg, err := pq.NewConfig(url)
 	if err != nil {
 		return nil, err
 	}
+	// Send a query and its arguments together. Otherwise pq prepares every
+	// query first, a round trip more for each.
+	cfg.BinaryParameters = true
+	conn, err := pq.NewConnectorConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(conn)
 	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(2)
+	// Keep what a burst opened for a while: a new connection costs the
+	// database a process and both sides a password hash.
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -136,10 +147,14 @@ func (s *Store) RevokeApp(ctx context.Context, name string) error {
 		`UPDATE apps SET revoked_at = now() WHERE name = $1 AND revoked_at IS NULL`, name))
 }
 
-// Touch records that a client was seen, at most once a minute per client.
-func (s *Store) Touch(ctx context.Context, id int64) error {
+// Touch records that a client was seen, at most once a minute per client. a is
+// the client as just read, so that most calls need no statement at all.
+func (s *Store) Touch(ctx context.Context, a App) error {
+	if a.LastSeenAt != nil && time.Since(*a.LastSeenAt).Abs() < time.Minute {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE apps SET last_seen_at = now()
-		WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')`, id)
+		WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')`, a.ID)
 	return err
 }
 

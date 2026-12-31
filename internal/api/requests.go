@@ -103,10 +103,10 @@ func (s *Server) validate(in *requestIn, app string) string {
 	return ""
 }
 
-func (s *Server) enqueue(ctx context.Context, appID int64, in requestIn) (store.Request, error) {
+func (s *Server) enqueue(ctx context.Context, appID int64, in requestIn, seal store.Seal) (store.Request, error) {
 	q, err := s.Store.CreateRequest(ctx, appID, store.NewRequest{Model: in.Model, Endpoint: in.Endpoint,
 		Priority: in.Priority, NotBefore: in.NotBefore, Deadline: in.Deadline, Kind: in.Kind, Ref: in.Ref},
-		in.Body, queue.SealWith(s.Queue.Keys))
+		in.Body, seal)
 	if err == nil {
 		s.Queue.Kick()
 	}
@@ -126,7 +126,7 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, code)
 		return
 	}
-	q, err := s.enqueue(r.Context(), client(r).ID, in)
+	q, err := s.enqueue(r.Context(), client(r).ID, in, queue.SealWith(s.Queue.Keys))
 	if errors.Is(err, store.ErrInvalid) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -334,29 +334,35 @@ func (s *Server) openAIChat(w http.ResponseWriter, r *http.Request) {
 		openAIErr(w, status, code)
 		return
 	}
-	q, err := s.enqueue(r.Context(), client(r).ID, in)
+	// Start listening as soon as the request has an id, before the queue can
+	// see it: it may finish at once.
+	var id int64
+	var ch <-chan struct{}
+	seal := queue.SealWith(s.Queue.Keys)
+	q, err := s.enqueue(r.Context(), client(r).ID, in, func(rid int64, field string, plain []byte) (string, error) {
+		id, ch = rid, s.Queue.Done(rid)
+		return seal(rid, field, plain)
+	})
 	if err != nil {
+		if ch != nil {
+			s.Queue.Forget(id, ch)
+		}
 		s.Log.Error("queue openai request", "err", err)
 		openAIErr(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(MaxSyncWait + time.Minute))
-	ch := s.Queue.Done(q.ID)
-	if q2, err := s.Store.RequestByID(r.Context(), q.ID); err == nil && q2.State != "queued" && q2.State != "running" {
-		s.Queue.Forget(q.ID, ch) // finished before we started waiting
-	} else {
-		select {
-		case <-ch:
-		case <-time.After(MaxSyncWait):
-			s.Queue.Forget(q.ID, ch)
-			s.withdraw(client(r).ID, q.ID)
-			openAIErr(w, http.StatusGatewayTimeout, "not finished after 60 minutes; withdrawn")
-			return
-		case <-r.Context().Done():
-			s.Queue.Forget(q.ID, ch)
-			s.withdraw(client(r).ID, q.ID)
-			return
-		}
+	select {
+	case <-ch:
+	case <-time.After(MaxSyncWait):
+		s.Queue.Forget(q.ID, ch)
+		s.withdraw(client(r).ID, q.ID)
+		openAIErr(w, http.StatusGatewayTimeout, "not finished after 60 minutes; withdrawn")
+		return
+	case <-r.Context().Done():
+		s.Queue.Forget(q.ID, ch)
+		s.withdraw(client(r).ID, q.ID)
+		return
 	}
 	q, err = s.Store.RequestByID(r.Context(), q.ID)
 	if err != nil {
